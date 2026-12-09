@@ -11,14 +11,23 @@ Interpretation:
     IVR <= 25  ->  IV is depressed ->  BUY premium (long straddles / pre-event)
     25-74      ->  neutral         ->  skip unless another catalyst present
 
-Because Tradier doesn't expose a historical IV series, we approximate
-IV Rank using 30-day Historical Volatility (HV30) as a proxy for the
-IV surface. For each ticker we:
+WHAT THIS ACTUALLY MEASURES (read before trusting the name)
+Tradier doesn't expose a historical IV series, so the traded signal is NOT a
+true IV rank. It is `iv_vs_hv_range`: the current ATM IMPLIED vol positioned
+within the trailing 52-week range of 30-day REALIZED vol (HV30). That is an
+implied-vs-realized comparison. A true IV rank (current IV within the range of
+the bot's own accumulated IV readings) is computed alongside and reported as
+`iv_rank` once enough same-source history exists (see IV_SIGNAL_MODE).
 
+Implied vol comes from the chain's greeks, else from a Black-Scholes inversion
+of the ATM option's own quote (labelled model_bs_from_mid). It is never
+replaced by realized vol — a ticker with no implied vol gets no signal.
+
+For each ticker we:
     1. Download 1 year of daily prices via yfinance
     2. Compute a rolling 30-day HV from log-returns
-    3. Pull the current ATM IV from Tradier (nearest 30-DTE expiry)
-    4. Calculate IV Rank against the HV rolling distribution
+    3. Pull the current ATM IV (nearest expiry in the target DTE window)
+    4. Position it within the HV30 52-week range; compute true IV rank if possible
     5. Score and rank candidates
 
 Run as a standalone scanner:
@@ -30,7 +39,6 @@ Or import and call:
 
 import math
 import datetime
-import time
 import uuid
 
 import numpy as np
@@ -41,9 +49,12 @@ from universe import load_universe
 from market_filter import filter_universe
 from tradier_client import (
     get_options_expirations, get_options_chain, get_quote,
-    get_open_positions, get_option_mid, MOCK_MODE,
+    get_open_positions, get_open_orders, working_order_symbols, get_option_mid, MOCK_MODE,
 )
-from order_manager import place_and_confirm, recover_pending_orders
+from order_manager import (
+    place_and_confirm, place_multileg_and_confirm, lookup_multileg,
+    recover_pending_orders, make_order_tag,
+)
 from risk_manager import (
     pre_trade_check,
     record_trade,
@@ -56,6 +67,7 @@ from state_io import (file_lock, atomic_write_json, read_json,
                       StateCorruption, abort_on_corruption)
 from utils import now_est, today_est, is_market_session_open
 from heartbeat import beat
+from monitor_scheduler import MonitorScheduler
 
 
 # --- Strategy Config -----------------------------------------------------------
@@ -218,11 +230,55 @@ def compute_hv30(close: pd.Series) -> pd.Series:
     return hv
 
 
-def get_atm_iv(ticker: str) -> float | None:
+def _bs_price(S: float, K: float, T: float, sigma: float, is_call: bool) -> float:
+    if T <= 0 or sigma <= 0:
+        return max(0.0, (S - K) if is_call else (K - S))
+    d1 = (math.log(S / K) + 0.5 * sigma ** 2 * T) / (sigma * math.sqrt(T))
+    d2 = d1 - sigma * math.sqrt(T)
+    n = lambda x: 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))  # noqa: E731
+    return S * n(d1) - K * n(d2) if is_call else K * n(-d2) - S * n(-d1)
+
+
+def implied_vol_from_price(price: float, S: float, K: float, T: float,
+                           is_call: bool = True) -> float | None:
     """
-    Pull the ATM call IV from the nearest expiry within TARGET_DTE range.
-    Returns annualised IV as a float (e.g. 0.35 = 35%), or None on failure.
+    Black-Scholes implied volatility (r = 0, no dividends) by bisection.
+    None when the price is outside the no-arbitrage bounds or inputs are bad.
+    This IS implied volatility — backed out of an option price — not a
+    realized-volatility stand-in; its provenance says it is model-derived.
     """
+    if price <= 0 or S <= 0 or K <= 0 or T <= 0:
+        return None
+    intrinsic = max(0.0, (S - K) if is_call else (K - S))
+    upper = S if is_call else K
+    if not (intrinsic < price < upper):
+        return None
+    lo, hi = 1e-4, 5.0
+    for _ in range(100):
+        mid = (lo + hi) / 2
+        if _bs_price(S, K, T, mid, is_call) > price:
+            hi = mid
+        else:
+            lo = mid
+        if hi - lo < 1e-6:
+            break
+    return (lo + hi) / 2
+
+
+def get_atm_iv(ticker: str) -> dict | None:
+    """
+    ATM implied vol from the nearest expiry within the TARGET_DTE range, with
+    provenance:
+        {"iv", "source", "expiration", "strike", "data_quality", "quote_age_sec"}
+
+    source = "broker_chain_mid_iv"   — the chain's greeks (ORATS via Tradier)
+           | "model_bs_from_mid"     — Black-Scholes inversion of the ATM call's
+                                       own bid/ask midpoint (sandbox chains often
+                                       carry no greeks)
+    Returns None when neither is available. It never falls back to realized
+    volatility.
+    """
+    from data_quality import assess_quote
     exps = get_options_expirations(ticker)
     if not exps:
         return None
@@ -232,60 +288,105 @@ def get_atm_iv(ticker: str) -> float | None:
         return None
 
     today = today_est()    # ET — DTE math should rollover with the market
-    target_exp = None
+    target_exp, target_dte = None, None
     for exp in exps:
-        exp_date = datetime.date.fromisoformat(exp)
-        dte = (exp_date - today).days
+        dte = (datetime.date.fromisoformat(exp) - today).days
         if TARGET_DTE_MIN <= dte <= TARGET_DTE_MAX:
-            target_exp = exp
+            target_exp, target_dte = exp, dte
             break
-
     if not target_exp:
         return None
 
     chain = get_options_chain(ticker, target_exp)
-    if not chain:
-        return None
-
-    calls = [c for c in chain if c.get("option_type") == "call"]
+    calls = [c for c in chain or [] if c.get("option_type") == "call"]
     if not calls:
         return None
+    atm = min(calls, key=lambda c: abs(float(c.get("strike", 0)) - stock_price))
+    q = assess_quote(atm, "exit")            # label only; the value is still reported
+    base = {"expiration": target_exp, "strike": float(atm.get("strike", 0)),
+            "data_quality": q["data_quality"], "quote_age_sec": q["age_sec"]}
 
-    # Find the strike closest to current price (ATM)
-    atm = min(
-        calls,
-        key=lambda c: abs(float(c.get("strike", 0)) - stock_price)
-    )
     greeks = atm.get("greeks") or {}
-    iv = greeks.get("mid_iv") or greeks.get("smv_vol")
-    if iv is None:
-        return None
-
     try:
-        return float(iv)
+        iv = float(greeks.get("mid_iv") or greeks.get("smv_vol") or 0)
     except (TypeError, ValueError):
-        return None
+        iv = 0.0
+    if iv > 0:
+        return {**base, "iv": iv, "source": "broker_chain_mid_iv"}
+
+    bid = float(atm.get("bid", 0) or 0)
+    ask = float(atm.get("ask", 0) or 0)
+    if bid > 0 and ask > bid:
+        model = implied_vol_from_price((bid + ask) / 2, stock_price, float(atm.get("strike", 0)),
+                                       target_dte / 365.0, is_call=True)
+        if model:
+            return {**base, "iv": model, "source": "model_bs_from_mid"}
+    return None
+
+
+# The metric the IV-rank strategy trades on. Named for what it is:
+#   "iv_vs_hv_range" — current ATM IMPLIED vol positioned within the trailing
+#                      52-week range of 30-day REALIZED vol, 0–100. This is what
+#                      the bot has always traded under the label "IV Rank"; it is
+#                      an implied-vs-realized comparison, NOT an IV rank.
+#   "true_iv_rank"   — current IV within the trailing range of the bot's own
+#                      accumulated daily IV readings (same source only). Needs
+#                      TRUE_IV_RANK_MIN_READINGS readings spanning at least
+#                      TRUE_IV_RANK_MIN_SPAN_DAYS; unavailable until then.
+# Switching modes changes which trades are taken and has not been backtested
+# (the saved backtest uses realized vol for BOTH sides) — it is a research
+# decision, not a bug fix, so the default preserves the traded behaviour.
+IV_SIGNAL_MODE = "iv_vs_hv_range"
+TRUE_IV_RANK_MIN_READINGS = 200
+TRUE_IV_RANK_MIN_SPAN_DAYS = 300
+
+
+def _true_iv_rank(ticker: str, iv: float, source: str) -> tuple[float | None, str]:
+    """(rank, status) from accumulated same-source IV history."""
+    try:
+        from iv_provider import _load_history, record_iv
+        record_iv(ticker, iv, source=source)
+        rows = [r for r in _load_history().get(ticker, [])
+                if isinstance(r, dict) and r.get("source", "broker_chain_mid_iv") == source]
+    except Exception as e:
+        return None, f"iv history unavailable ({e})"
+    vals = [float(r["iv"]) for r in rows if r.get("iv")]
+    if len(vals) < TRUE_IV_RANK_MIN_READINGS:
+        return None, f"insufficient IV history ({len(vals)}/{TRUE_IV_RANK_MIN_READINGS} readings)"
+    try:
+        span = (datetime.date.fromisoformat(rows[-1]["date"])
+                - datetime.date.fromisoformat(rows[0]["date"])).days
+    except (KeyError, ValueError):
+        span = 0
+    if span < TRUE_IV_RANK_MIN_SPAN_DAYS:
+        return None, f"IV history spans only {span} days (need {TRUE_IV_RANK_MIN_SPAN_DAYS})"
+    lo, hi = min(vals), max(vals)
+    if hi <= lo:
+        return None, "flat IV history"
+    return round(max(0.0, min(100.0, (iv - lo) / (hi - lo) * 100)), 1), "ok"
 
 
 def compute_iv_rank(ticker: str) -> dict:
     """
-    Compute IV Rank and related metrics for a single ticker.
+    Volatility metrics for one ticker, each with its provenance:
 
-    Returns:
-        {
-            "ticker":       str,
-            "iv_rank":      float  (0-100),
-            "atm_iv":       float  (annualised, e.g. 0.35),
-            "hv30_current": float,
-            "hv30_52w_low": float,
-            "hv30_52w_high":float,
-            "signal":       "sell_premium" | "buy_premium" | "neutral",
-            "error":        str | None,
-        }
+        atm_iv            current ATM implied vol (None if unavailable)
+        iv_source         broker_chain_mid_iv | model_bs_from_mid | None
+        iv_rank           TRUE IV rank from accumulated IV history, or None
+        iv_rank_status    why it is None, if it is
+        iv_vs_hv_range    implied vol within the 52w range of realized HV30 (0–100)
+        iv_hv_ratio       atm_iv / hv30_current
+        signal_metric     IV_SIGNAL_MODE; signal_value its value
+        signal            sell_premium | buy_premium | neutral
+
+    When implied vol is unavailable the result is an error, not a realized-
+    volatility substitute presented as IV (which the old code did silently).
     """
     empty = {
-        "ticker": ticker, "iv_rank": None, "atm_iv": None,
+        "ticker": ticker, "iv_rank": None, "iv_rank_status": None, "atm_iv": None,
+        "iv_source": None, "iv_vs_hv_range": None, "iv_hv_ratio": None,
         "hv30_current": None, "hv30_52w_low": None, "hv30_52w_high": None,
+        "signal_metric": IV_SIGNAL_MODE, "signal_value": None,
         "signal": "neutral", "error": None,
     }
 
@@ -303,49 +404,59 @@ def compute_iv_rank(ticker: str) -> dict:
     hv_low  = float(hv_52w.min())
     hv_high = float(hv_52w.max())
     hv_now  = float(hv.iloc[-1])
+    hv_fields = {"hv30_current": round(hv_now, 4), "hv30_52w_low": round(hv_low, 4),
+                 "hv30_52w_high": round(hv_high, 4)}
 
-    # 3. ATM IV from Tradier (MOCK_MODE -> fall back to HV as IV proxy)
-    atm_iv = get_atm_iv(ticker)
-    if atm_iv is None:
-        # Use current HV as proxy when broker data unavailable
-        atm_iv = hv_now
+    # 3. ATM implied vol — broker greeks, else model-inverted from the quote.
+    iv_info = get_atm_iv(ticker)
+    if not iv_info:
+        return {**empty, **hv_fields,
+                "error": "implied volatility unavailable (no greeks and no usable ATM quote)"}
+    atm_iv = float(iv_info["iv"])
 
     # Sanity bounds
     if atm_iv < MIN_ATM_IV or atm_iv > MAX_ATM_IV:
-        return {**empty,
-                "atm_iv": round(atm_iv, 4),
+        return {**empty, **hv_fields, "atm_iv": round(atm_iv, 4), "iv_source": iv_info["source"],
                 "error": f"ATM IV={atm_iv:.1%} outside tradeable range"}
 
-    # 4. IV Rank against HV distribution
-    iv_range = hv_high - hv_low
-    if iv_range < 0.01:
-        iv_rank = 50.0   # Flat vol regime - call it neutral
-    else:
-        iv_rank = max(0.0, min(100.0, (atm_iv - hv_low) / iv_range * 100))
+    # 4a. Implied vs realized-range position (the metric the strategy trades).
+    hv_range = hv_high - hv_low
+    iv_vs_hv_range = 50.0 if hv_range < 0.01 else max(0.0, min(100.0, (atm_iv - hv_low) / hv_range * 100))
+    # 4b. True IV rank, only from enough same-source IV history.
+    true_rank, rank_status = _true_iv_rank(ticker, atm_iv, iv_info["source"])
+
+    value = iv_vs_hv_range if IV_SIGNAL_MODE == "iv_vs_hv_range" else true_rank
 
     # 5. Signal
-    if iv_rank >= IVR_SELL_THRESHOLD:
+    if value is None:
+        signal = "neutral"
+    elif value >= IVR_SELL_THRESHOLD:
         signal = "sell_premium"
-    elif iv_rank <= IVR_BUY_THRESHOLD:
+    elif value <= IVR_BUY_THRESHOLD:
         signal = "buy_premium"
     else:
         signal = "neutral"
 
     print(
-        f"[IVRank] {ticker} | IVR: {iv_rank:.1f} | ATM IV: {atm_iv:.1%} | "
-        f"HV30: {hv_now:.1%} | 52W HV [{hv_low:.1%}-{hv_high:.1%}] | "
-        f"Signal: {signal}"
+        f"[IVRank] {ticker} | {IV_SIGNAL_MODE}: "
+        f"{'n/a' if value is None else f'{value:.1f}'} | ATM IV: {atm_iv:.1%} "
+        f"({iv_info['source']}, {iv_info['data_quality']}) | HV30: {hv_now:.1%} | "
+        f"52W HV [{hv_low:.1%}-{hv_high:.1%}] | true IVR: "
+        f"{true_rank if true_rank is not None else rank_status} | Signal: {signal}"
     )
 
     return {
-        "ticker":        ticker,
-        "iv_rank":       round(iv_rank, 1),
-        "atm_iv":        round(atm_iv, 4),
-        "hv30_current":  round(hv_now, 4),
-        "hv30_52w_low":  round(hv_low, 4),
-        "hv30_52w_high": round(hv_high, 4),
-        "signal":        signal,
-        "error":         None,
+        **empty, **hv_fields,
+        "iv_rank":        true_rank,
+        "iv_rank_status": rank_status,
+        "atm_iv":         round(atm_iv, 4),
+        "iv_source":      iv_info["source"],
+        "iv_data_quality": iv_info["data_quality"],
+        "iv_vs_hv_range": round(iv_vs_hv_range, 1),
+        "iv_hv_ratio":    round(atm_iv / hv_now, 3) if hv_now > 0 else None,
+        "signal_value":   None if value is None else round(value, 1),
+        "signal":         signal,
+        "error":          None if value is not None else f"signal metric unavailable: {rank_status}",
     }
 
 
@@ -812,11 +923,61 @@ def _select_long_straddle(
 
 
 # --- Trade Execution -----------------------------------------------------------
+#
+# CONSTRUCTION LIFECYCLE
+# ----------------------
+# A spread used to be built by sending each leg as its own order. When a later
+# leg failed after an earlier one filled, the function returned before anything
+# was recorded: BLDR bought nine protective puts, its next leg failed, and the
+# nine puts ($2,880 of premium against a ~$1,302 spread budget) sat in no book
+# until the orphan reconciler found them. WDC stopped after three of four
+# condor legs the same way.
+#
+# Now every construction is a DURABLE RECORD in iv_rank_positions.json that is
+# written BEFORE any order is sent and updated after every fill:
+#
+#   opening    → record written, order being submitted/worked
+#   uncertain  → order outcome not confirmed (timeout, restart); fills unknown
+#   open       → every leg filled the same quantity: a normal managed position
+#   incomplete → legs filled unevenly; the residual is real exposure and is
+#                managed per INCOMPLETE_CONSTRUCTION_POLICY
+#   closing    → an exit was decided; stays closing (sticky) until the broker
+#                confirms every leg flat, whatever the exit rule says later
+#
+# Each leg carries target_qty, filled_qty, entry_price (average of its actual
+# fills, None if the broker never reported one), closed_qty and exit_price.
+# Nothing is inferred from an order's status alone: fills come from the
+# broker's per-leg exec quantities, and positions are cross-checked against the
+# broker's position list every monitor cycle.
+#
+# Entries use ONE multileg order (Tradier class=multileg) so the broker works
+# the whole package; USE_MULTILEG_ORDERS=False falls back to legging in, with
+# the same per-fill bookkeeping.
+
+USE_MULTILEG_ORDERS = True
+ENTRY_ORDER_TIMEOUT = 30.0
+EXIT_ORDER_TIMEOUT = 20.0
+
+# What to do with a construction that filled unevenly. "unwind" closes the
+# residual legs (shorts first) — the entry intent failed, so the bot removes
+# the exposure it did not mean to hold instead of completing it with more risk.
+# "alert_only" leaves it in place (still counted by every risk check) for an
+# operator to decide.
+INCOMPLETE_CONSTRUCTION_POLICY = "unwind"
+
+# Commission estimate per contract per leg, used ONLY in worst-case and cost
+# estimates (the same figure the backtests use). Actual fees are not reported
+# by the order endpoints.
+FEE_PER_CONTRACT_EST = 0.65
+
+_OPEN_SIDE = {"long": "buy_to_open", "short": "sell_to_open"}
+_CLOSE_SIDE = {"long": "sell_to_close", "short": "buy_to_close"}
+
 
 def execute_iv_rank_trade(setup: dict) -> bool:
     """
-    Execute a single IV Rank trade (credit spread or straddle).
-    Returns True if all orders placed successfully.
+    Execute a single IV Rank trade (credit spread / condor / straddle).
+    Returns True only if a balanced position was opened.
     """
     ticker  = setup["ticker"]
     signal  = setup["signal"]
@@ -841,6 +1002,7 @@ def execute_iv_rank_trade(setup: dict) -> bool:
     if not legs:
         print(f"[IVRank] No qualifying legs found for {ticker}")
         return False
+    legs["setup_score"] = score
 
     strategy = legs["strategy"]
 
@@ -851,320 +1013,398 @@ def execute_iv_rank_trade(setup: dict) -> bool:
     elif strategy == "iron_condor":
         return _execute_iron_condor(ticker, legs, budget, equity)
     elif strategy == "long_straddle":
-        return _execute_straddle(ticker, legs, budget)
+        return _execute_straddle(ticker, legs, budget, equity)
 
     return False
 
 
 def _execute_bull_put(ticker: str, legs: dict, budget: float, equity: float) -> bool:
-    """Place sell + buy legs for a bull-put credit spread."""
+    """Open a bull-put credit spread as one construction."""
     return _execute_credit_vertical(ticker, legs, budget, equity, opt_type="put")
 
 
 def _execute_bear_call(ticker: str, legs: dict, budget: float, equity: float) -> bool:
-    """Place sell + buy legs for a bear-call credit spread."""
+    """Open a bear-call credit spread as one construction."""
     return _execute_credit_vertical(ticker, legs, budget, equity, opt_type="call")
+
+
+def _plan_leg(contract: dict, side: str, opt_type: str) -> dict:
+    bid = float(contract.get("bid", 0) or 0)
+    ask = float(contract.get("ask", 0) or 0)
+    return {"symbol": contract.get("symbol"), "side": side,
+            "strike": float(contract.get("strike", 0) or 0), "type": opt_type,
+            "plan_bid": bid, "plan_ask": ask, "plan_mid": round((bid + ask) / 2, 4)}
 
 
 def _execute_credit_vertical(
     ticker: str, legs: dict, budget: float, equity: float, opt_type: str
 ) -> bool:
-    """
-    Place the two legs of a defined-risk credit vertical (bull-put or
-    bear-call — mechanically identical, only the option type differs).
-    """
-    max_risk_per_contract = legs["max_risk"]
-    if max_risk_per_contract <= 0:
-        return False
-
-    # Size by budget (capital to deploy), then clamp so the position's WORST-CASE
-    # loss — max_risk_per_contract * qty, which a gap can realise in full — stays
-    # within the per-trade loss cap (risk_manager.MAX_TRADE_LOSS_PCT). This is what
-    # stops one spread from gapping to a loss big enough to trip the daily halt.
-    quantity = max(1, int(budget // max_risk_per_contract))
-    capped = cap_contracts_by_max_loss(quantity, max_risk_per_contract, equity)
-    if capped < quantity:
-        print(
-            f"[IVRank] {ticker} size capped {quantity}→{capped} by per-trade loss "
-            f"limit (max risk ${max_risk_per_contract:,.0f}/contract, "
-            f"cap ${max_trade_loss_dollars(equity):,.0f})"
-        )
-    if capped <= 0:
-        print(
-            f"[IVRank] {ticker} skipped — one contract's max risk "
-            f"${max_risk_per_contract:,.0f} exceeds the per-trade loss cap "
-            f"${max_trade_loss_dollars(equity):,.0f}"
-        )
-        return False
-    quantity = capped
-    label  = legs["strategy"].replace("_", "-").replace("-spread", " spread")
-    suffix = "P" if opt_type == "put" else "C"
-
-    # Buy the protection leg FIRST. Ordering matters for a credit spread: if
-    # we sold first and the buy failed, we'd be left holding a naked short.
-    # Buying first means the worst case is an unused long option, not naked risk.
-    buy_mid = round(
-        (float(legs["buy_leg"].get("bid", 0)) +
-         float(legs["buy_leg"].get("ask", 0))) / 2, 2
-    )
-    buy_fill = place_and_confirm(
-        symbol=ticker,
-        option_symbol=legs["buy_symbol"],
-        side="buy_to_open",
-        quantity=quantity,
-        order_type="limit",
-        price=round(buy_mid * (1 + LEG_FILL_BUFFER), 2),   # cross toward ask to fill
-        strategy="iv_rank",
-        fallback_price=buy_mid,
-        timeout=30.0,
-    )
-    if not buy_fill.ok or buy_fill.filled_qty <= 0:
-        print(f"[IVRank] Protection (buy) leg did not fill: {buy_fill.reason} — aborting, no naked risk.")
-        return False
-
-    # Match the sell quantity to whatever the buy leg actually filled, so the
-    # spread is always balanced (no naked shorts from a partial buy fill).
-    spread_qty = int(buy_fill.filled_qty)
-    sell_mid = round(
-        (float(legs["sell_leg"].get("bid", 0)) +
-         float(legs["sell_leg"].get("ask", 0))) / 2, 2
-    )
-    sell_fill = place_and_confirm(
-        symbol=ticker,
-        option_symbol=legs["sell_symbol"],
-        side="sell_to_open",
-        quantity=spread_qty,
-        order_type="limit",
-        price=round(sell_mid * (1 - LEG_FILL_BUFFER), 2),   # cross toward bid to fill
-        strategy="iv_rank",
-        fallback_price=sell_mid,
-        timeout=30.0,
-    )
-    if not sell_fill.ok or sell_fill.filled_qty <= 0:
-        # The credit leg didn't fill — we hold a long option we didn't want.
-        # Flag loudly; reconciliation will surface it on the dashboard.
-        print(f"[IVRank] WARNING: sell leg did not fill ({sell_fill.reason}). "
-              f"Holding {spread_qty} long ${legs['buy_strike']}{suffix} — review and close if undesired.")
-        return False
-
-    record_trade(ticker)
-
-    # Record the position so the monitor can manage its exit. Entry credit is
-    # the actual net credit we received (short fill − long fill), not the
-    # pre-trade mid estimate.
-    entry_credit = round(float(sell_fill.avg_fill_price) - float(buy_fill.avg_fill_price), 2)
-    _add_iv_position({
-        "id":           uuid.uuid4().hex[:12],
-        "ticker":       ticker,
-        "strategy":     legs["strategy"],
-        "expiration":   legs["expiration"],
-        "quantity":     int(sell_fill.filled_qty),
-        "entry_time":   now_est().isoformat(),
-        "entry_credit": entry_credit if entry_credit > 0 else legs["net_credit"],
-        "max_risk":     legs["max_risk"],
-        "setup_score":  legs.get("setup_score"),
-        "legs": [
-            {"symbol": legs["sell_symbol"], "side": "short", "strike": legs["sell_strike"],
-             "type": opt_type, "entry_price": float(sell_fill.avg_fill_price)},
-            {"symbol": legs["buy_symbol"], "side": "long", "strike": legs["buy_strike"],
-             "type": opt_type, "entry_price": float(buy_fill.avg_fill_price)},
-        ],
-    })
-
-    print(
-        f"[IVRank] [OK] {label.capitalize()} filled | {ticker} | "
-        f"${legs['sell_strike']}{suffix} / ${legs['buy_strike']}{suffix} | "
-        f"x{sell_fill.filled_qty} | Credit: ${entry_credit:.2f}/contract"
-    )
-    return True
+    """A defined-risk credit vertical (bull-put or bear-call) as one package."""
+    plan = [_plan_leg(legs["sell_leg"], "short", opt_type),
+            _plan_leg(legs["buy_leg"], "long", opt_type)]
+    return _execute_construction(ticker, legs["strategy"], legs["expiration"], plan,
+                                 budget, equity, legs)
 
 
 def _execute_iron_condor(ticker: str, legs: dict, budget: float, equity: float) -> bool:
+    """A 4-leg iron condor as one package (all four legs or none)."""
+    plan = [_plan_leg(legs["short_put"], "short", "put"),
+            _plan_leg(legs["long_put"], "long", "put"),
+            _plan_leg(legs["short_call"], "short", "call"),
+            _plan_leg(legs["long_call"], "long", "call")]
+    return _execute_construction(ticker, "iron_condor", legs["expiration"], plan,
+                                 budget, equity, legs)
+
+
+def _execute_straddle(ticker: str, legs: dict, budget: float, equity: float | None = None) -> bool:
+    """A long straddle (call + put) as one debit package."""
+    plan = [_plan_leg(legs["call_leg"], "long", "call"),
+            _plan_leg(legs["put_leg"], "long", "put")]
+    if equity is None:
+        from tradier_client import get_account_balance
+        equity = float(get_account_balance().get("total_equity", 0) or 0)
+    return _execute_construction(ticker, "long_straddle", legs["expiration"], plan,
+                                 budget, equity, legs)
+
+
+# ── Pricing / sizing ─────────────────────────────────────────────────────────
+
+def _limit_px(leg: dict) -> float:
+    """Per-leg working price: cross LEG_FILL_BUFFER toward the far side."""
+    m = leg["plan_mid"]
+    return m * (1 + LEG_FILL_BUFFER) if leg["side"] == "long" else m * (1 - LEG_FILL_BUFFER)
+
+
+def _net_limit(plan: list[dict]) -> tuple[str, float]:
+    """(order_type, positive net price) for the package at working prices."""
+    net = sum((_limit_px(l) if l["side"] == "short" else -_limit_px(l)) for l in plan)
+    return ("credit", round(net, 2)) if net > 0 else ("debit", round(-net, 2))
+
+
+def unit_worst_case(plan: list[dict], price_key: str = "limit") -> float | None:
+    """Worst-case loss of ONE unit of the construction at its working prices,
+    including estimated commissions on open and close."""
+    from exposure import structure_worst_case
+    legs = [{"type": l["type"], "strike": l["strike"],
+             "qty": 1 if l["side"] == "long" else -1,
+             "entry_price": _limit_px(l) if price_key == "limit" else l.get("entry_price")}
+            for l in plan]
+    wc, _exact = structure_worst_case(legs)
+    if wc is None:
+        return None
+    return round(wc + FEE_PER_CONTRACT_EST * len(plan) * 2, 2)
+
+
+def _size_construction(budget: float, equity: float, unit_wc: float) -> int:
     """
-    Place a 4-leg iron condor. Leg order matters for risk: BUY both protective
-    wings FIRST (long put + long call), THEN sell the two short legs. That way,
-    if a short leg fails to fill, the worst case is owning long options
-    (defined risk) — never a naked short.
+    Contracts such that BOTH the budget and the per-trade worst-case loss cap
+    hold. No minimum of one: if a single unit does not fit, the answer is 0.
     """
-    max_risk = legs["max_risk"]
-    if max_risk <= 0:
+    if not unit_wc or unit_wc <= 0:
+        return 0
+    qty = int(budget // unit_wc)
+    return max(0, cap_contracts_by_max_loss(qty, unit_wc, equity))
+
+
+def _requote(ticker: str, expiration: str, plan: list[dict]) -> str | None:
+    """
+    Re-read every leg's quote immediately before submission. Updates the plan's
+    prices in place; returns a reason string if the construction is no longer
+    tradeable (missing/stale/one-sided quote on any leg).
+    """
+    from data_quality import assess_quote
+    chain = {c.get("symbol"): c for c in get_options_chain(ticker, expiration)}
+    for leg in plan:
+        c = chain.get(leg["symbol"])
+        if not c:
+            return f"leg {leg['symbol']} no longer quoted"
+        q = assess_quote(c, "entry")
+        if not q["ok"]:
+            return f"leg {leg['symbol']}: {q['reason']}"
+        bid, ask = float(c.get("bid", 0) or 0), float(c.get("ask", 0) or 0)
+        if _spread_quality(bid, ask) > MAX_SPREAD_PCT:
+            return f"leg {leg['symbol']} spread widened to {_spread_quality(bid, ask):.0%}"
+        leg.update(plan_bid=bid, plan_ask=ask, plan_mid=round((bid + ask) / 2, 4),
+                   quote_age_sec=q["age_sec"], data_quality=q["data_quality"])
+    return None
+
+
+def _revalidate_economics(strategy: str, plan: list[dict]) -> str | None:
+    """Re-apply the selection floors to the refreshed quotes."""
+    if strategy == "long_straddle":
+        return None
+    shorts = [l for l in plan if l["side"] == "short"]
+    longs = [l for l in plan if l["side"] == "long"]
+    credit = sum(l["plan_mid"] for l in shorts) - sum(l["plan_mid"] for l in longs)
+    if credit <= 0:
+        return f"net credit at refreshed mids is {credit:.2f}"
+    widths = []
+    for opt in ("put", "call"):
+        s = [l for l in shorts if l["type"] == opt]
+        g = [l for l in longs if l["type"] == opt]
+        if s and g:
+            widths.append(abs(s[0]["strike"] - g[0]["strike"]))
+    width = max(widths) if widths else 0
+    floor = {"bull_put_spread": BULL_PUT_MIN_CREDIT_FRAC,
+             "bear_call_spread": BC_MIN_CREDIT_FRAC}.get(strategy, 0.0)
+    if width and credit < width * floor:
+        return f"refreshed credit {credit:.2f} below {floor:.0%} of {width:.2f} width"
+    return None
+
+
+# ── The construction record ──────────────────────────────────────────────────
+
+def _new_record(ticker: str, strategy: str, expiration: str, plan: list[dict],
+                qty: int, setup_score) -> dict:
+    from data_quality import label
+    return {
+        "id":              uuid.uuid4().hex[:12],
+        "ticker":          ticker,
+        "strategy":        strategy,
+        "expiration":      expiration,
+        "status":          "opening",
+        "quantity":        0,
+        "target_quantity": int(qty),
+        "entry_time":      now_est().isoformat(),
+        "setup_score":     setup_score,
+        "provenance":      label(),
+        "legs": [{
+            "symbol": l["symbol"], "side": l["side"], "strike": l["strike"], "type": l["type"],
+            "target_qty": int(qty), "filled_qty": 0, "entry_price": None,
+            "closed_qty": 0, "exit_price": None,
+            "plan_price": round(_limit_px(l), 4),
+            "quote_age_sec": l.get("quote_age_sec"), "data_quality": l.get("data_quality"),
+        } for l in plan],
+        "events": [],
+    }
+
+
+def _event(rec: dict, msg: str) -> None:
+    rec.setdefault("events", []).append({"t": now_est().isoformat(timespec="seconds"), "msg": msg})
+    rec["events"] = rec["events"][-40:]
+
+
+def _merge_fill(prev_qty: int, prev_px, add_qty: int, add_px):
+    """Weighted-average price after adding a fill. None if either price is unknown."""
+    if add_qty <= 0:
+        return prev_px
+    if prev_qty <= 0:
+        return add_px
+    if prev_px is None or add_px is None:
+        return None
+    return round((prev_qty * prev_px + add_qty * add_px) / (prev_qty + add_qty), 4)
+
+
+def _leg(rec: dict, symbol: str) -> dict | None:
+    return next((l for l in rec["legs"] if l["symbol"] == symbol), None)
+
+
+def _apply_entry_fill(rec: dict, symbol: str, qty: int, price) -> None:
+    leg = _leg(rec, symbol)
+    if leg is None or qty <= 0:
+        return
+    leg["entry_price"] = _merge_fill(leg["filled_qty"], leg["entry_price"], qty, price)
+    leg["filled_qty"] += int(qty)
+
+
+def _apply_exit_fill(rec: dict, symbol: str, qty: int, price) -> None:
+    leg = _leg(rec, symbol)
+    if leg is None or qty <= 0:
+        return
+    leg["exit_price"] = _merge_fill(leg["closed_qty"], leg["exit_price"], qty, price)
+    leg["closed_qty"] += int(qty)
+
+
+def _held(leg: dict) -> int:
+    return max(0, int(leg.get("filled_qty", 0)) - int(leg.get("closed_qty", 0)))
+
+
+def _classify_entry(rec: dict) -> str:
+    """Status after the entry order resolved: void / open / incomplete."""
+    filled = [int(l["filled_qty"]) for l in rec["legs"]]
+    if all(f == 0 for f in filled):
+        return "void"
+    if len(set(filled)) == 1:
+        return "open"
+    return "incomplete"
+
+
+def _finalize_entry_state(rec: dict) -> None:
+    """Derive quantity / entry credit / max risk from ACTUAL fills."""
+    from exposure import structure_worst_case
+    status = _classify_entry(rec)
+    rec["status"] = status
+    if status == "open":
+        rec["quantity"] = rec["legs"][0]["filled_qty"]
+        prices = [l["entry_price"] for l in rec["legs"]]
+        if all(p is not None for p in prices):
+            net = sum((l["entry_price"] if l["side"] == "short" else -l["entry_price"])
+                      for l in rec["legs"])
+            if rec["strategy"] == "long_straddle":
+                rec["entry_debit"] = round(-net, 4)
+            else:
+                rec["entry_credit"] = round(net, 4)
+            unit = [{"type": l["type"], "strike": l["strike"],
+                     "qty": 1 if l["side"] == "long" else -1, "entry_price": l["entry_price"]}
+                    for l in rec["legs"]]
+            wc, _ = structure_worst_case(unit)
+            rec["max_risk"] = wc
+        else:
+            rec["pricing"] = "entry price missing on a leg — P&L will be reported unknown"
+    elif status == "incomplete":
+        rec["quantity"] = 0
+
+
+def _add_or_replace(rec: dict) -> None:
+    with file_lock(IVR_POSITIONS_FILE):
+        positions = [p for p in _load_iv_positions() if p.get("id") != rec["id"]]
+        positions.append(rec)
+        _save_iv_positions(positions)
+
+
+def _execute_construction(ticker: str, strategy: str, expiration: str, plan: list[dict],
+                          budget: float, equity: float, legs_info: dict) -> bool:
+    from risk_manager import authorize_entry, release_entry
+
+    stale = _requote(ticker, expiration, plan)
+    if stale:
+        print(f"[IVRank] {ticker} {strategy} not submitted — {stale}")
+        return False
+    bad = _revalidate_economics(strategy, plan)
+    if bad:
+        print(f"[IVRank] {ticker} {strategy} not submitted — {bad}")
         return False
 
-    # Same per-trade worst-case loss cap as the credit verticals: a condor's max
-    # loss (one side blowing out) can also be realised on a gap, so clamp qty so
-    # max_risk * qty stays within MAX_TRADE_LOSS_PCT of equity.
-    quantity = max(1, int(budget // max_risk))
-    capped = cap_contracts_by_max_loss(quantity, max_risk, equity)
-    if capped < quantity:
-        print(
-            f"[IVRank] {ticker} condor size capped {quantity}→{capped} by per-trade "
-            f"loss limit (max risk ${max_risk:,.0f}/contract, "
-            f"cap ${max_trade_loss_dollars(equity):,.0f})"
-        )
-    if capped <= 0:
-        print(
-            f"[IVRank] {ticker} condor skipped — one contract's max risk "
-            f"${max_risk:,.0f} exceeds the per-trade loss cap "
-            f"${max_trade_loss_dollars(equity):,.0f}"
-        )
+    unit_wc = unit_worst_case(plan)
+    if unit_wc is None:
+        print(f"[IVRank] {ticker} {strategy} has undefined worst-case risk — refusing")
         return False
-    quantity = capped
+    qty = _size_construction(budget, equity, unit_wc)
+    if qty <= 0:
+        print(f"[IVRank] {ticker} {strategy} skipped — one unit's worst case ${unit_wc:,.0f} "
+              f"does not fit budget ${budget:,.0f} / per-trade cap "
+              f"${max_trade_loss_dollars(equity):,.0f}")
+        return False
 
-    def _leg_mid_est(leg: dict) -> float:
-        return round((float(leg.get("bid", 0)) + float(leg.get("ask", 0))) / 2, 2)
+    auth = authorize_entry(ticker, "iv_rank", unit_wc * qty)
+    if not auth.get("approved"):
+        print(f"[IVRank] {ticker} {strategy} not authorized — {auth.get('reason')}")
+        return False
 
-    def _buy_px(mid: float) -> float:
-        return round(mid * (1 + LEG_FILL_BUFFER), 2)   # cross toward ask to fill
+    rec = _new_record(ticker, strategy, expiration, plan, qty, legs_info.get("setup_score"))
+    rec["worst_case_at_entry"] = round(unit_wc * qty, 2)
+    try:
+        _add_or_replace(rec)      # durable BEFORE any order leaves
+    finally:
+        release_entry(auth.get("key"))
 
-    def _sell_px(mid: float) -> float:
-        return round(mid * (1 - LEG_FILL_BUFFER), 2)   # cross toward bid to fill
+    if USE_MULTILEG_ORDERS:
+        _submit_multileg_entry(rec, plan)
+    else:
+        _submit_legged_entry(rec, plan)
 
-    # ── 1. Buy the long put wing (protection) ────────────────────────────────
-    lp_mid = _leg_mid_est(legs["long_put"])
-    lp = place_and_confirm(
-        symbol=ticker, option_symbol=legs["long_put_symbol"], side="buy_to_open",
-        quantity=quantity, order_type="limit", price=_buy_px(lp_mid),
-        strategy="iv_rank", fallback_price=lp_mid, timeout=30.0,
+    return _settle_entry(rec)
+
+
+def _submit_multileg_entry(rec: dict, plan: list[dict]) -> None:
+    order_type, net = _net_limit(plan)
+    # The tag is generated and persisted BEFORE the order goes out, so a crash
+    # at any point after this leaves a record recovery can look up.
+    tag = make_order_tag("iv_rank", rec["ticker"])
+    rec["entry_order"] = {"mode": "multileg", "type": order_type, "limit": net, "tag": tag,
+                          "submitted_at": now_est().isoformat()}
+    _add_or_replace(rec)
+    res = place_multileg_and_confirm(
+        tag=tag,
+        symbol=rec["ticker"],
+        legs=[{"option_symbol": l["symbol"], "side": _OPEN_SIDE[l["side"]],
+               "quantity": rec["target_quantity"], "price_hint": _limit_px(l)} for l in plan],
+        order_type=order_type, price=net, strategy="iv_rank", timeout=ENTRY_ORDER_TIMEOUT,
+        meta={"construction_id": rec["id"], "worst_case_loss": rec["worst_case_at_entry"]},
     )
-    if not lp.ok or lp.filled_qty <= 0:
-        print(f"[IVRank] Condor long-put leg did not fill: {lp.reason} — aborting, no risk taken.")
-        return False
-    qty = int(lp.filled_qty)   # everything else matches the first wing's fill
-
-    # ── 2. Buy the long call wing (protection) ───────────────────────────────
-    lc_mid = _leg_mid_est(legs["long_call"])
-    lc = place_and_confirm(
-        symbol=ticker, option_symbol=legs["long_call_symbol"], side="buy_to_open",
-        quantity=qty, order_type="limit", price=_buy_px(lc_mid),
-        strategy="iv_rank", fallback_price=lc_mid, timeout=30.0,
-    )
-    if not lc.ok or lc.filled_qty <= 0:
-        print(f"[IVRank] WARNING: condor long-call leg failed ({lc.reason}). "
-              f"Holding {qty} long ${legs['long_put_strike']:.0f}P — review/close if undesired.")
-        return False
-    qty = min(qty, int(lc.filled_qty))
-
-    # ── 3. Sell the short put (credit) ───────────────────────────────────────
-    sp_mid = _leg_mid_est(legs["short_put"])
-    sp = place_and_confirm(
-        symbol=ticker, option_symbol=legs["short_put_symbol"], side="sell_to_open",
-        quantity=qty, order_type="limit", price=_sell_px(sp_mid),
-        strategy="iv_rank", fallback_price=sp_mid, timeout=30.0,
-    )
-    if not sp.ok or sp.filled_qty <= 0:
-        print(f"[IVRank] WARNING: condor short-put leg failed ({sp.reason}). "
-              f"Holding the two long wings (defined risk) on {ticker} — review/close.")
-        return False
-
-    # ── 4. Sell the short call (credit) ──────────────────────────────────────
-    sc_mid = _leg_mid_est(legs["short_call"])
-    sc = place_and_confirm(
-        symbol=ticker, option_symbol=legs["short_call_symbol"], side="sell_to_open",
-        quantity=qty, order_type="limit", price=_sell_px(sc_mid),
-        strategy="iv_rank", fallback_price=sc_mid, timeout=30.0,
-    )
-    if not sc.ok or sc.filled_qty <= 0:
-        print(f"[IVRank] WARNING: condor short-call leg failed ({sc.reason}). "
-              f"Holding long wings + short put (a bull-put spread + long call) on {ticker} — review/close.")
-        return False
-
-    record_trade(ticker)
-
-    # Actual net credit from the four fills: (shorts received) − (longs paid).
-    entry_credit = round(
-        (float(sp.avg_fill_price) + float(sc.avg_fill_price))
-        - (float(lp.avg_fill_price) + float(lc.avg_fill_price)), 2
-    )
-    _add_iv_position({
-        "id":           uuid.uuid4().hex[:12],
-        "ticker":       ticker,
-        "strategy":     "iron_condor",
-        "expiration":   legs["expiration"],
-        "quantity":     int(qty),
-        "entry_time":   now_est().isoformat(),
-        "entry_credit": entry_credit if entry_credit > 0 else legs["net_credit"],
-        "max_risk":     legs["max_risk"],
-        "setup_score":  legs.get("setup_score"),
-        "legs": [
-            {"symbol": legs["short_put_symbol"],  "side": "short", "strike": legs["short_put_strike"],
-             "type": "put",  "entry_price": float(sp.avg_fill_price)},
-            {"symbol": legs["long_put_symbol"],   "side": "long",  "strike": legs["long_put_strike"],
-             "type": "put",  "entry_price": float(lp.avg_fill_price)},
-            {"symbol": legs["short_call_symbol"], "side": "short", "strike": legs["short_call_strike"],
-             "type": "call", "entry_price": float(sc.avg_fill_price)},
-            {"symbol": legs["long_call_symbol"],  "side": "long",  "strike": legs["long_call_strike"],
-             "type": "call", "entry_price": float(lc.avg_fill_price)},
-        ],
-    })
-
-    print(
-        f"[IVRank] [OK] Iron condor filled | {ticker} | "
-        f"${legs['short_put_strike']:.0f}/{legs['long_put_strike']:.0f}P + "
-        f"${legs['short_call_strike']:.0f}/{legs['long_call_strike']:.0f}C | "
-        f"x{qty} | Credit: ${entry_credit:.2f}/contract"
-    )
-    return True
+    rec["entry_order"].update(order_id=res.order_id, tag=res.tag, status=res.status,
+                              resolved=res.resolved)
+    for lf in res.legs:
+        _apply_entry_fill(rec, lf.option_symbol, lf.filled_qty, lf.avg_fill_price)
+    _event(rec, f"entry multileg {order_type} {net:.2f}: {res.reason}")
+    if not res.resolved:
+        rec["status"] = "uncertain"
+    _add_or_replace(rec)
 
 
-def _execute_straddle(ticker: str, legs: dict, budget: float) -> bool:
-    """Place call + put for a long straddle."""
-    total_per_contract = legs["total_debit"]
-    if total_per_contract <= 0:
-        return False
-
-    quantity = max(1, int(budget // total_per_contract))
-
-    fills: dict[str, float] = {}   # side_label -> avg fill price
-    filled_legs = 0
-    for side_label, symbol, mid in [
-        ("call", legs["call_symbol"], legs["call_mid"]),
-        ("put",  legs["put_symbol"],  legs["put_mid"]),
-    ]:
+def _submit_legged_entry(rec: dict, plan: list[dict]) -> None:
+    """Fallback: leg in one order at a time (longs first), booking every fill."""
+    rec["entry_order"] = {"mode": "legged", "submitted_at": now_est().isoformat(), "legs": {}}
+    _add_or_replace(rec)
+    qty = rec["target_quantity"]
+    for l in sorted(plan, key=lambda x: 0 if x["side"] == "long" else 1):
+        if qty <= 0:
+            break
+        tag = make_order_tag("iv_rank", rec["ticker"])
+        rec["entry_order"]["legs"][l["symbol"]] = {"tag": tag, "resolved": False}
+        _add_or_replace(rec)
         fill = place_and_confirm(
-            symbol=ticker,
-            option_symbol=symbol,
-            side="buy_to_open",
-            quantity=quantity,
-            order_type="limit",
-            price=round(mid * 1.05, 2),   # 5% buffer for fills
-            strategy="iv_rank",
-            fallback_price=mid,
-            timeout=30.0,
+            tag=tag,
+            symbol=rec["ticker"], option_symbol=l["symbol"], side=_OPEN_SIDE[l["side"]],
+            quantity=qty, order_type="limit", price=round(_limit_px(l), 2),
+            strategy="iv_rank", timeout=ENTRY_ORDER_TIMEOUT,
+            meta={"construction_id": rec["id"], "worst_case_loss": rec["worst_case_at_entry"]},
         )
-        if not fill.ok or fill.filled_qty <= 0:
-            print(f"[IVRank] {side_label} leg did not fill: {fill.reason}")
-            if filled_legs > 0:
-                print(f"[IVRank] WARNING: straddle is one-legged ({filled_legs}/2 filled). "
-                      f"Review {ticker} — you hold a directional position, not a straddle.")
-            return False
-        fills[side_label] = float(fill.avg_fill_price)
-        filled_legs += 1
+        px = fill.avg_fill_price if fill.price_source == "broker" and fill.avg_fill_price > 0 else None
+        _apply_entry_fill(rec, l["symbol"], int(fill.filled_qty), px)
+        rec["entry_order"]["legs"][l["symbol"]] = {"order_id": fill.order_id, "tag": fill.tag,
+                                                   "status": fill.status, "resolved": fill.resolved}
+        _event(rec, f"entry leg {l['symbol']}: {fill.reason}")
+        if not fill.resolved:
+            rec["status"] = "uncertain"
+            _add_or_replace(rec)
+            return
+        _add_or_replace(rec)
+        # Later legs never exceed what the earlier legs actually filled.
+        qty = min(qty, int(fill.filled_qty))
+
+
+def _settle_entry(rec: dict) -> bool:
+    ticker = rec["ticker"]
+    if rec["status"] == "uncertain":
+        print(f"[IVRank] WARNING: {ticker} {rec['strategy']} entry outcome unconfirmed — "
+              f"recorded as UNCERTAIN; new risk is blocked until it is reconciled")
+        _notify_construction(rec, "Construction outcome unconfirmed")
+        return False
+    _finalize_entry_state(rec)
+    if rec["status"] == "void":
+        with file_lock(IVR_POSITIONS_FILE):
+            _save_iv_positions([p for p in _load_iv_positions() if p.get("id") != rec["id"]])
+        print(f"[IVRank] {ticker} {rec['strategy']} did not fill — nothing held")
+        return False
+    _add_or_replace(rec)
+    if rec["status"] == "incomplete":
+        desc = ", ".join(f"{l['symbol']} {l['filled_qty']}/{l['target_qty']}" for l in rec["legs"])
+        print(f"[IVRank] WARNING: {ticker} {rec['strategy']} filled UNEVENLY ({desc}) — "
+              f"tracked as incomplete; policy={INCOMPLETE_CONSTRUCTION_POLICY}")
+        _notify_construction(rec, "Incomplete construction")
+        if INCOMPLETE_CONSTRUCTION_POLICY == "unwind":
+            _close_iv_position(rec, "incomplete_construction_unwind")
+        return False
 
     record_trade(ticker)
-
-    entry_debit = round(fills["call"] + fills["put"], 2)
-    _add_iv_position({
-        "id":          uuid.uuid4().hex[:12],
-        "ticker":      ticker,
-        "strategy":    "long_straddle",
-        "expiration":  legs["expiration"],
-        "quantity":    int(quantity),
-        "entry_time":  now_est().isoformat(),
-        "entry_debit": entry_debit if entry_debit > 0 else (legs["total_debit"] / 100),
-        "setup_score": legs.get("setup_score"),
-        "legs": [
-            {"symbol": legs["call_symbol"], "side": "long", "strike": float(legs["call_leg"].get("strike", 0)),
-             "type": "call", "entry_price": fills["call"]},
-            {"symbol": legs["put_symbol"], "side": "long", "strike": float(legs["put_leg"].get("strike", 0)),
-             "type": "put", "entry_price": fills["put"]},
-        ],
-    })
-
-    print(
-        f"[IVRank] [OK] Long straddle filled | {ticker} | "
-        f"x{quantity} | Debit: ${entry_debit:.2f}/contract"
-    )
+    credit = rec.get("entry_credit")
+    debit = rec.get("entry_debit")
+    px = (f"Credit: ${credit:.2f}" if credit is not None else
+          f"Debit: ${debit:.2f}" if debit is not None else "entry price partly unknown")
+    print(f"[IVRank] [OK] {rec['strategy']} opened | {ticker} | x{rec['quantity']} | {px}/contract")
     return True
+
+
+def _notify_construction(rec: dict, subject: str) -> None:
+    try:
+        from event_notifier import _dispatch
+        _dispatch(subject=f"{subject}: {rec['ticker']} {rec['strategy']}",
+                  lines=[f"{l['side']} {l['symbol']} filled {l['filled_qty']}/{l['target_qty']}"
+                         for l in rec["legs"]] + [f"status={rec['status']} id={rec['id']}"],
+                  severity="warning")
+    except Exception as e:
+        print(f"[IVRank] notify failed: {e}")
 
 
 # --- Position Monitoring & Exits -----------------------------------------------
@@ -1180,36 +1420,73 @@ def _update_iv_position(updated: dict) -> None:
         _save_iv_positions(positions)
 
 
+def _normalize(pos: dict) -> dict:
+    """
+    Bring a legacy record (pre per-leg tracking) into the current shape
+    without inventing anything: every leg is taken to have filled `quantity`,
+    and legs listed in `closed_legs` are taken as closed at their recorded
+    `exit_prices` (None if absent).
+    """
+    if pos.get("legs") and all("filled_qty" in l for l in pos["legs"]):
+        pos.setdefault("status", "open")
+        return pos
+    qty = int(pos.get("quantity", 0) or 0)
+    closed = set(pos.get("closed_legs", []) or [])
+    exits = pos.get("exit_prices", {}) or {}
+    for l in pos.get("legs", []):
+        l.setdefault("target_qty", qty)
+        l["filled_qty"] = qty
+        px = l.get("entry_price")
+        l["entry_price"] = float(px) if px not in (None, "") and float(px) > 0 else None
+        l["closed_qty"] = qty if l["symbol"] in closed else 0
+        l["exit_price"] = exits.get(l["symbol"]) if l["symbol"] in closed else None
+    pos.setdefault("status", "closing" if closed else "open")
+    pos.setdefault("target_quantity", qty)
+    return pos
+
+
+def _leg_quote(symbol: str, underlying: str, expiration: str) -> dict | None:
+    """{bid, ask, mid, ...raw} for one contract from its chain, or None."""
+    for c in get_options_chain(underlying, expiration):
+        if c.get("symbol") == symbol:
+            bid = float(c.get("bid", 0) or 0)
+            ask = float(c.get("ask", 0) or 0)
+            mid = (bid + ask) / 2 if bid > 0 and ask > 0 else (ask or bid or 0.0)
+            return {**c, "bid": bid, "ask": ask, "mid": mid}
+    return None
+
+
 def _spread_cost_to_close(pos: dict) -> float | None:
     """
-    Current net debit to buy back a defined-risk credit position:
-    Σ(short leg mids) − Σ(long leg mids).
-
-    Works for a 2-leg vertical (1 short, 1 long) AND a 4-leg iron condor
-    (2 short, 2 long). Returns None if any SHORT leg can't be priced (we must
-    buy those back, so we can't act without a quote).
+    EXECUTABLE net debit to buy back a credit structure now: Σ short ASKS −
+    Σ long BIDS. The old midpoint mark understated what a stop actually costs
+    by half of every leg's spread. Returns None if any short leg has no ask
+    (it must be bought back, so we can't act without one).
     """
     cost = 0.0
     for leg in pos["legs"]:
-        m = _leg_mid(leg["symbol"], pos["ticker"], pos["expiration"])
-        if leg["side"] == "short":
-            if m <= 0:
+        q = _leg_quote(leg["symbol"], pos["ticker"], pos["expiration"])
+        if leg.get("side") == "short":
+            if not q or q["ask"] <= 0:
                 return None
-            cost += m
+            cost += q["ask"]
         else:
-            cost -= max(m, 0.0)
+            cost -= max(q["bid"], 0.0) if q else 0.0
+        if q and q.get("mid"):
+            leg["last_mark"] = round(q["mid"], 4)
     return round(cost, 2)
 
 
 def _straddle_value(pos: dict) -> float | None:
-    """Current combined value of a long straddle (call mid + put mid)."""
+    """Executable (bid-side) value of a long straddle, None if unpriced."""
     total = 0.0
     seen = 0
     for leg in pos["legs"]:
-        m = _leg_mid(leg["symbol"], pos["ticker"], pos["expiration"])
-        if m > 0:
-            total += m
+        q = _leg_quote(leg["symbol"], pos["ticker"], pos["expiration"])
+        if q and q["bid"] > 0:
+            total += q["bid"]
             seen += 1
+            leg["last_mark"] = round(q["mid"], 4)
     return round(total, 2) if seen else None
 
 
@@ -1251,13 +1528,35 @@ def _straddle_exit_decision(pos: dict) -> tuple[bool, str]:
 
 
 def monitor_iv_rank_positions() -> None:
-    """Check every open IV-rank position and close those that hit an exit."""
-    positions = _load_iv_positions()
+    """
+    One management pass over every IV-rank record:
+      1. reconcile records against the broker (fills, external closes);
+      2. keep closing anything already `closing` (sticky exits);
+      3. unwind `incomplete` constructions (per policy);
+      4. evaluate exit rules on `open` positions.
+    Runs regardless of whether new entries are allowed.
+    """
+    positions = [_normalize(p) for p in _load_iv_positions()]
     if not positions:
         return
-    print(f"[IVRank] Monitoring {len(positions)} open IV-rank position(s)...")
+    print(f"[IVRank] Monitoring {len(positions)} IV-rank record(s)...")
+    try:
+        reconcile_iv_positions()
+    except Exception as e:
+        print(f"[IVRank] reconcile error (continuing with exits): {e}")
+    positions = [_normalize(p) for p in _load_iv_positions()]
     for pos in list(positions):
         try:
+            status = pos.get("status", "open")
+            if status in ("opening", "uncertain"):
+                continue                       # reconcile_iv_positions owns these
+            if status == "closing":
+                _close_iv_position(pos, pos.get("exit_reason") or "resume_close")
+                continue
+            if status == "incomplete":
+                if INCOMPLETE_CONSTRUCTION_POLICY == "unwind":
+                    _close_iv_position(pos, "incomplete_construction_unwind")
+                continue
             # Iron condors and bear-call spreads share the credit-based exit
             # logic with bull-put spreads (all are defined-risk credit
             # positions managed by % of the credit / DTE).
@@ -1274,59 +1573,191 @@ def monitor_iv_rank_positions() -> None:
             print(f"[IVRank] monitor error on {pos.get('id')}: {e}")
 
 
+def _broker_signed_qty(broker_positions: list[dict]) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for p in broker_positions or []:
+        sym = p.get("symbol")
+        if sym:
+            out[str(sym)] = out.get(str(sym), 0) + int(float(p.get("quantity", 0) or 0))
+    return out
+
+
+def _sync_with_broker(pos: dict, broker_qty: dict[str, int]) -> bool:
+    """
+    Reduce legs the broker no longer holds (closed outside the bot, expired,
+    assigned). The missing quantity is booked as closed with an UNKNOWN exit
+    price — never with a guessed one. Returns True if anything changed.
+    """
+    changed = False
+    for leg in pos["legs"]:
+        held = _held(leg)
+        if held <= 0:
+            continue
+        sign = 1 if leg["side"] == "long" else -1
+        at_broker = broker_qty.get(leg["symbol"], 0) * sign
+        at_broker = max(0, at_broker)
+        if at_broker < held:
+            gone = held - at_broker
+            leg["exit_price"] = None       # part of the leg closed at an unknown price
+            leg["closed_qty"] += gone
+            leg["exit_price_status"] = "unknown_external"
+            _event(pos, f"{leg['symbol']}: broker holds {at_broker}, book held {held} — "
+                        f"{gone} closed outside the bot (exit price unknown)")
+            changed = True
+        elif at_broker > held and not pos.get("broker_excess_flagged"):
+            pos["broker_excess_flagged"] = True
+            _event(pos, f"{leg['symbol']}: broker holds {at_broker} > book {held} — "
+                        f"excess is NOT managed by this record")
+            changed = True
+    return changed
+
+
+def _all_closed(pos: dict) -> bool:
+    return all(_held(l) == 0 for l in pos["legs"])
+
+
 def _close_iv_position(pos: dict, reason: str) -> bool:
     """
-    Close every leg of an IV-rank position at market, journal the result, and
-    remove it from the book. Short legs are closed FIRST (risk reduction).
+    Close every held leg, persisting progress after EACH fill, and journal +
+    remove the record only once the broker confirms every leg flat.
 
-    Per-leg progress is persisted so a leg that already closed isn't re-sent
-    if a later leg's order fails and we retry next cycle.
+    * The exit is sticky: the record is marked `closing` with its reason, and
+      later cycles keep closing it even if the exit rule no longer fires.
+    * A leg counts as closed only for the quantity the broker actually filled
+      (a partial fill used to mark the whole leg closed).
+    * Before sending anything, the broker's positions and working orders are
+      read strictly; a failed read means "try again next cycle", and a leg that
+      already has a working order is not sent again (no duplicate closes).
     """
+    pos = _normalize(pos)
     ticker = pos["ticker"]
-    qty    = int(pos["quantity"])
-    closed = set(pos.get("closed_legs", []))
-    exit_prices = dict(pos.get("exit_prices", {}))
+    if pos.get("status") != "closing":
+        pos["status"] = "closing"
+        pos["exit_reason"] = reason
+        pos["exit_decided_at"] = now_est().isoformat()
+        _event(pos, f"exit decided: {reason}")
+        _update_iv_position(pos)
+    reason = pos.get("exit_reason") or reason
 
-    legs_sorted = sorted(pos["legs"], key=lambda l: 0 if l["side"] == "short" else 1)
-    for leg in legs_sorted:
-        if leg["symbol"] in closed:
-            continue
-        side = "buy_to_close" if leg["side"] == "short" else "sell_to_close"
-        fill = place_and_confirm(
-            symbol=ticker, option_symbol=leg["symbol"], side=side,
-            quantity=qty, order_type="market", strategy="iv_rank",
-            fallback_price=float(leg.get("entry_price", 0) or 0), timeout=20.0,
-        )
-        if fill.ok and fill.filled_qty > 0:
-            closed.add(leg["symbol"])
-            exit_prices[leg["symbol"]] = float(fill.avg_fill_price)
-        else:
-            # Persist what we've closed so we don't double-close on retry.
-            pos["closed_legs"] = list(closed)
-            pos["exit_prices"] = exit_prices
+    if not MOCK_MODE:
+        try:
+            broker_positions = get_open_positions(strict=True)
+            working = working_order_symbols(get_open_orders(strict=True))
+        except Exception as e:
+            print(f"[IVRank] {ticker}: broker state unreadable ({e}) — close deferred")
+            return False
+        if _sync_with_broker(pos, _broker_signed_qty(broker_positions)):
             _update_iv_position(pos)
-            print(f"[IVRank] Could not close leg {leg['symbol']} ({fill.reason}) — retrying next cycle")
+        busy = [l["symbol"] for l in pos["legs"] if _held(l) > 0 and l["symbol"] in working]
+        if busy:
+            print(f"[IVRank] {ticker}: close order already working for {busy} — waiting")
             return False
 
-    # All legs closed → compute true P&L and journal it.
-    pnl_dollar, pnl_pct, entry_ref, exit_ref, rep_symbol = _compute_iv_pnl(pos, exit_prices)
+    if not _all_closed(pos):
+        held_qtys = {_held(l) for l in pos["legs"] if _held(l) > 0}
+        held_legs = [l for l in pos["legs"] if _held(l) > 0]
+        if USE_MULTILEG_ORDERS and len(held_legs) >= 2 and len(held_qtys) == 1:
+            _close_multileg(pos, held_legs, held_qtys.pop())
+        else:
+            _close_legged(pos, held_legs)
 
+    if not _all_closed(pos):
+        remaining = ", ".join(f"{l['symbol']} {_held(l)}" for l in pos["legs"] if _held(l) > 0)
+        print(f"[IVRank] {ticker}: still holding {remaining} — retrying next cycle")
+        return False
+
+    _finalize_close(pos, reason)
+    return True
+
+
+def _close_multileg(pos: dict, held_legs: list[dict], qty: int) -> None:
+    res = place_multileg_and_confirm(
+        symbol=pos["ticker"],
+        legs=[{"option_symbol": l["symbol"], "side": _CLOSE_SIDE[l["side"]], "quantity": qty,
+               "price_hint": l.get("last_mark") or l.get("entry_price") or 0} for l in held_legs],
+        order_type="market", strategy="iv_rank", timeout=EXIT_ORDER_TIMEOUT,
+        meta={"construction_id": pos["id"], "closing": True},
+    )
+    for lf in res.legs:
+        _apply_exit_fill(pos, lf.option_symbol, lf.filled_qty, lf.avg_fill_price)
+    _event(pos, f"close multileg: {res.reason}")
+    _update_iv_position(pos)
+
+
+def _close_legged(pos: dict, held_legs: list[dict]) -> None:
+    for leg in sorted(held_legs, key=lambda l: 0 if l["side"] == "short" else 1):
+        qty = _held(leg)
+        if qty <= 0:
+            continue
+        fill = place_and_confirm(
+            symbol=pos["ticker"], option_symbol=leg["symbol"], side=_CLOSE_SIDE[leg["side"]],
+            quantity=qty, order_type="market", strategy="iv_rank",
+            fallback_price=None, timeout=EXIT_ORDER_TIMEOUT,
+            meta={"construction_id": pos["id"], "closing": True},
+        )
+        px = fill.avg_fill_price if fill.price_source == "broker" and fill.avg_fill_price > 0 else None
+        _apply_exit_fill(pos, leg["symbol"], int(fill.filled_qty), px)
+        _event(pos, f"close leg {leg['symbol']}: {fill.reason}")
+        _update_iv_position(pos)          # persist after EVERY fill
+        if not fill.ok or _held(leg) > 0:
+            print(f"[IVRank] Could not fully close {leg['symbol']} ({fill.reason}) — "
+                  f"{_held(leg)} left; retrying next cycle")
+            return
+
+
+def _position_pnl(pos: dict) -> tuple[float | None, float | None]:
+    """
+    Realized P&L from per-leg fills: Σ long (exit−entry) − Σ short (exit−entry),
+    × closed qty × 100. None when any traded quantity lacks a confirmed price.
+    Percent is relative to the entry credit/debit (or worst case at entry).
+    """
+    total = 0.0
+    for l in pos["legs"]:
+        q = int(l.get("closed_qty", 0))
+        if q <= 0:
+            continue
+        if l.get("entry_price") is None or l.get("exit_price") is None:
+            return None, None
+        sign = 1 if l["side"] == "long" else -1
+        total += sign * (float(l["exit_price"]) - float(l["entry_price"])) * q * 100
+    base = None
+    qty = int(pos.get("quantity", 0) or 0)
+    if pos.get("entry_credit") and qty:
+        base = float(pos["entry_credit"]) * 100 * qty
+    elif pos.get("entry_debit") and qty:
+        base = float(pos["entry_debit"]) * 100 * qty
+    elif pos.get("worst_case_at_entry"):
+        base = float(pos["worst_case_at_entry"])
+    pct = round(total / base * 100, 2) if base else None
+    return round(total, 2), pct
+
+
+def _finalize_close(pos: dict, reason: str) -> None:
+    ticker = pos["ticker"]
+    pnl_dollar, pnl_pct = _position_pnl(pos)
+    known = pnl_dollar is not None
+    rep = next((l["symbol"] for l in pos["legs"] if l["side"] == "short"), pos["legs"][0]["symbol"])
+    qty = max((int(l.get("closed_qty", 0)) for l in pos["legs"]), default=0)
     try:
         record_closed_trade(
-            option_symbol=rep_symbol,
+            option_symbol=rep,
             underlying=ticker,
-            entry_price=entry_ref,
-            exit_price=exit_ref,
+            entry_price=pos.get("entry_credit", pos.get("entry_debit")),
+            exit_price=None,
             quantity=qty,
             expiration=pos["expiration"],
             entry_time=pos.get("entry_time"),
             exit_reason=reason,
             setup_score=pos.get("setup_score"),
-            signals={"strategy_detail": pos["strategy"],
-                     "legs": [l["symbol"] for l in pos["legs"]]},
+            signals={"strategy_detail": pos["strategy"], "construction_status": pos.get("status"),
+                     "legs": [{k: l.get(k) for k in ("symbol", "side", "filled_qty", "entry_price",
+                                                      "closed_qty", "exit_price", "exit_price_status")}
+                              for l in pos["legs"]]},
             strategy="iv_rank",
-            pnl_dollar=round(pnl_dollar, 2),
-            pnl_pct=round(pnl_pct, 2),
+            pnl_dollar=pnl_dollar if known else None,
+            pnl_pct=(pnl_pct if pnl_pct is not None else 0.0) if known else None,
+            pnl_status="computed" if known else "unknown",
+            provenance=pos.get("provenance"),
         )
     except Exception as e:
         print(f"[IVRank] Failed to journal IV-rank close for {pos['id']}: {e}")
@@ -1336,9 +1767,9 @@ def _close_iv_position(pos: dict, reason: str) -> bool:
         notify_position_closed(
             ticker=ticker,
             contract=f"{pos['strategy']} {pos['expiration']}",
-            pnl_dollar=round(pnl_dollar, 2),
-            pnl_pct=round(pnl_pct, 1),
-            reason=reason,
+            pnl_dollar=pnl_dollar if known else 0.0,
+            pnl_pct=pnl_pct or 0.0,
+            reason=reason + ("" if known else " (P&L unknown)"),
             strategy="iv_rank",
             entry_time=pos.get("entry_time"),
         )
@@ -1346,8 +1777,8 @@ def _close_iv_position(pos: dict, reason: str) -> bool:
         print(f"[IVRank] notify failed: {e}")
 
     _remove_iv_position(pos["id"])
-    print(f"[IVRank] Closed {ticker} {pos['strategy']} | P&L: ${pnl_dollar:+,.2f} ({pnl_pct:+.1f}%) | {reason}")
-    return True
+    txt = f"${pnl_dollar:+,.2f}" if known else "UNKNOWN"
+    print(f"[IVRank] Closed {ticker} {pos['strategy']} | P&L: {txt} | {reason}")
 
 
 def _compute_iv_pnl(pos: dict, exit_prices: dict) -> tuple[float, float, float, float, str]:
@@ -1358,9 +1789,6 @@ def _compute_iv_pnl(pos: dict, exit_prices: dict) -> tuple[float, float, float, 
     """
     qty = int(pos["quantity"])
     if pos["strategy"] in ("bull_put_spread", "bear_call_spread", "iron_condor"):
-        # Credit structures (1 or 2 short legs): cost to close = Σ short exits −
-        # Σ long exits. Profit = credit received − cost to close. Works for any
-        # vertical (put or call side) and a 4-leg condor.
         credit = float(pos.get("entry_credit", 0) or 0)
         cost_to_close = sum(exit_prices.get(l["symbol"], 0.0) for l in pos["legs"] if l["side"] == "short") \
             - sum(exit_prices.get(l["symbol"], 0.0) for l in pos["legs"] if l["side"] == "long")
@@ -1377,54 +1805,141 @@ def _compute_iv_pnl(pos: dict, exit_prices: dict) -> tuple[float, float, float, 
         return pnl_dollar, pnl_pct, debit, round(exit_value, 4), pos["legs"][0]["symbol"]
 
 
+def _resolve_uncertain(pos: dict) -> bool:
+    """Try to confirm the entry fills of an opening/uncertain construction."""
+    order = pos.get("entry_order") or {}
+    if order.get("mode") == "multileg":
+        oid = order.get("order_id")
+        requested = [{"option_symbol": l["symbol"], "side": _OPEN_SIDE[l["side"]],
+                      "quantity": l["target_qty"]} for l in pos["legs"]]
+        if oid:
+            res = lookup_multileg(oid, requested, order.get("tag", ""))
+            if res is None or not res.resolved:
+                return False
+            for l in pos["legs"]:
+                l["filled_qty"] = 0
+                l["entry_price"] = None
+            for lf in res.legs:
+                _apply_entry_fill(pos, lf.option_symbol, lf.filled_qty, lf.avg_fill_price)
+            _event(pos, f"entry confirmed on recovery: {res.reason}")
+            return True
+        # Crashed after writing the record, before the order id came back:
+        # find it by tag. No order with the tag → it never reached the broker.
+        tag = order.get("tag")
+        if not tag:
+            return False
+        from tradier_client import find_orders_by_tag
+        try:
+            found = find_orders_by_tag(tag, strict=True)
+        except Exception:
+            return False
+        if not found:
+            _event(pos, "entry order never reached the broker")
+            return True
+        pos["entry_order"]["order_id"] = str(found[0].get("id", ""))
+        return _resolve_uncertain(pos)
+    # Legged entries: fills already applied are authoritative; only a leg
+    # whose order never resolved needs looking up.
+    from tradier_client import find_orders_by_tag
+    from order_manager import _interpret
+    for sym, info in (order.get("legs") or {}).items():
+        if info.get("resolved"):
+            continue
+        tag = info.get("tag")
+        if not tag:
+            return False
+        try:
+            found = find_orders_by_tag(tag, strict=True)
+        except Exception:
+            return False
+        if found:
+            r = _interpret(found[0], tag, str(found[0].get("id", "")))
+            if r is None:
+                return False               # still working at the broker
+            px = r.avg_fill_price if r.avg_fill_price > 0 else None
+            _apply_entry_fill(pos, sym, int(r.filled_qty), px)
+            _event(pos, f"entry leg {sym} confirmed on recovery: {r.reason}")
+        info["resolved"] = True
+    return True
+
+
+def apply_recovered_fills(results: list) -> int:
+    """Book fills that order_manager recovered for IV-rank constructions."""
+    n = 0
+    for r in results or []:
+        meta = getattr(r, "meta", None) or {}
+        cid = meta.get("construction_id")
+        if not cid:
+            continue
+        pos = next((p for p in _load_iv_positions() if p.get("id") == cid), None)
+        if not pos:
+            continue
+        pos = _normalize(pos)
+        closing = bool(meta.get("closing"))
+        apply = _apply_exit_fill if closing else _apply_entry_fill
+        if hasattr(r, "legs"):
+            for lf in r.legs:
+                apply(pos, lf.option_symbol, lf.filled_qty, lf.avg_fill_price)
+        elif getattr(r, "filled_qty", 0):
+            px = r.avg_fill_price if r.price_source == "broker" and r.avg_fill_price > 0 else None
+            apply(pos, meta.get("option_symbol"), int(r.filled_qty), px)
+        _event(pos, f"recovered fill after restart: {getattr(r, 'reason', '')}")
+        if not closing and pos.get("status") in ("opening", "uncertain"):
+            pos["status"] = "uncertain_recovered"
+        _update_iv_position(pos)
+        n += 1
+    return n
+
+
 def reconcile_iv_positions() -> int:
     """
-    Drop any IV-rank position whose legs are no longer at the broker (closed
-    externally / expired). Journals them as closed_externally. Runs at startup.
+    Bring every IV-rank record in line with the broker. Runs at startup and at
+    the top of every monitor pass.
+
+      * opening / uncertain → confirm fills from the order; void if nothing
+        filled, open / incomplete otherwise.
+      * every held leg → reduced to what the broker actually holds; missing
+        quantity is booked closed with an UNKNOWN exit price.
+      * a record with nothing left held → journaled (P&L unknown if any exit
+        price is unknown — never $0) and removed.
+
+    A failed broker read changes nothing. Returns the number of records that
+    were finalized.
     """
-    positions = _load_iv_positions()
-    if not positions:
-        return 0
-    if MOCK_MODE:
+    positions = [_normalize(p) for p in _load_iv_positions()]
+    if not positions or MOCK_MODE:
         return 0
     try:
         # strict=True → a failed broker read raises instead of returning [],
         # so a transient outage can't make us journal every open spread as
         # closed_externally and orphan it from exit management.
-        broker_syms = {p.get("symbol") for p in get_open_positions(strict=True) if p.get("symbol")}
+        broker_qty = _broker_signed_qty(get_open_positions(strict=True))
     except Exception as e:
         print(f"[IVRank] reconcile: could not query broker: {e}")
         return 0
 
-    stale = []
+    finalized = 0
     for pos in positions:
-        leg_syms = {l["symbol"] for l in pos["legs"]}
-        if not (leg_syms & broker_syms):   # none of its legs are still open
-            stale.append(pos)
-
-    for pos in stale:
-        print(f"[IVRank] Position {pos['id']} ({pos['ticker']} {pos['strategy']}) not at broker — journaling closed_externally")
-        try:
-            record_closed_trade(
-                option_symbol=pos["legs"][0]["symbol"],
-                underlying=pos["ticker"],
-                entry_price=float(pos.get("entry_credit", pos.get("entry_debit", 0)) or 0),
-                exit_price=0.0,
-                quantity=int(pos["quantity"]),
-                expiration=pos["expiration"],
-                entry_time=pos.get("entry_time"),
-                exit_reason="closed_externally",
-                setup_score=pos.get("setup_score"),
-                signals={"strategy_detail": pos["strategy"]},
-                strategy="iv_rank",
-                pnl_dollar=0.0,   # unknown — external close, mark flat
-                pnl_pct=0.0,
-            )
-        except Exception as e:
-            print(f"[IVRank] reconcile journal failed for {pos['id']}: {e}")
-        _remove_iv_position(pos["id"])
-
-    return len(stale)
+        status = pos.get("status", "open")
+        if status in ("opening", "uncertain", "uncertain_recovered"):
+            if status != "uncertain_recovered" and not _resolve_uncertain(pos):
+                _update_iv_position(pos)
+                continue
+            _finalize_entry_state(pos)
+            if pos["status"] == "void":
+                _remove_iv_position(pos["id"])
+                print(f"[IVRank] Construction {pos['id']} ({pos['ticker']}) confirmed unfilled — removed")
+                continue
+            _update_iv_position(pos)
+            if pos["status"] == "incomplete":
+                _notify_construction(pos, "Incomplete construction (recovered)")
+        if _sync_with_broker(pos, broker_qty):
+            _update_iv_position(pos)
+        if _all_closed(pos) and any(int(l.get("filled_qty", 0)) > 0 for l in pos["legs"]):
+            reason = pos.get("exit_reason") or "closed_externally"
+            _finalize_close(pos, reason)
+            finalized += 1
+    return finalized
 
 
 # --- Main Scanner --------------------------------------------------------------
@@ -1434,6 +1949,7 @@ def run_iv_rank_scan(
     universe_limit: int = UNIVERSE_LIMIT,
     min_score: int = MIN_SETUP_SCORE,
     output_csv: bool = True,
+    progress_cb=None,
 ) -> list[dict]:
     """
     Full IV Rank scan pipeline.
@@ -1464,16 +1980,18 @@ def run_iv_rank_scan(
     results = []
 
     for ticker in liquid:
+        if progress_cb:
+            progress_cb()
         ivr = compute_iv_rank(ticker)
 
         if ivr.get("error") or ivr.get("signal") == "neutral":
             continue
 
-        iv_rank = ivr["iv_rank"]
+        value   = ivr["signal_value"]
         atm_iv  = ivr["atm_iv"]
         signal  = ivr["signal"]
 
-        score = score_iv_setup(iv_rank, atm_iv, signal)
+        score = score_iv_setup(value, atm_iv, signal)
         if score < min_score:
             continue
 
@@ -1481,7 +1999,14 @@ def run_iv_rank_scan(
             "ticker":        ticker,
             "setup_score":   score,
             "signal":        signal,
-            "iv_rank":       iv_rank,
+            "signal_metric": ivr["signal_metric"],
+            "signal_value":  value,
+            "iv_rank":       ivr["iv_rank"],              # TRUE IV rank, None until history exists
+            "iv_rank_status": ivr["iv_rank_status"],
+            "iv_vs_hv_range": ivr["iv_vs_hv_range"],
+            "iv_hv_ratio":   ivr["iv_hv_ratio"],
+            "iv_source":     ivr["iv_source"],
+            "iv_data_quality": ivr.get("iv_data_quality"),
             "atm_iv":        round(atm_iv * 100, 1),    # display as %
             "hv30_current":  round(ivr["hv30_current"] * 100, 1),
             "hv30_52w_low":  round(ivr["hv30_52w_low"] * 100, 1),
@@ -1490,7 +2015,7 @@ def run_iv_rank_scan(
         results.append(result)
         print(
             f"[IVRank] [OK] {ticker} | Score: {score}/100 | "
-            f"IVR: {iv_rank:.1f} | Signal: {signal}"
+            f"{ivr['signal_metric']}: {value:.1f} | Signal: {signal}"
         )
 
     results.sort(key=lambda x: x["setup_score"], reverse=True)
@@ -1502,7 +2027,9 @@ def run_iv_rank_scan(
         arrow = "[!] SELL PREMIUM" if r["signal"] == "sell_premium" else "[+] BUY PREMIUM"
         print(
             f"\n#{i} {r['ticker']} | Score: {r['setup_score']}/100 | {arrow}"
-            f"\n    IVR: {r['iv_rank']:.1f} | ATM IV: {r['atm_iv']:.1f}% | "
+            f"\n    {r['signal_metric']}: {r['signal_value']:.1f} | "
+            f"true IVR: {r['iv_rank'] if r['iv_rank'] is not None else 'n/a'} | "
+            f"ATM IV: {r['atm_iv']:.1f}% ({r['iv_source']}) | "
             f"HV30: {r['hv30_current']:.1f}% "
             f"[52W: {r['hv30_52w_low']:.1f}%-{r['hv30_52w_high']:.1f}%]"
         )
@@ -1518,10 +2045,27 @@ def run_iv_rank_scan(
 
 # --- Bot Loop ------------------------------------------------------------------
 
+MONITOR_INTERVAL_SEC = 60
+
+
+def _manage_positions():
+    """Exit management + orphan reconciliation, on their own clock. Runs
+    whether or not new entries are allowed."""
+    if is_market_session_open(9, 35, 15, 30):
+        monitor_iv_rank_positions()
+    try:
+        import orphan_reconciler
+        orphan_reconciler.maybe_reconcile()
+    except Exception as e:
+        print(f"[IVRank] orphan reconcile failed (non-fatal): {e}")
+
+
 def run():
     """
     Standalone IV Rank bot loop.
-    Scans, scores, and executes IV Rank trades on a repeating timer.
+    Scans, scores, and executes IV Rank trades on a repeating timer; positions
+    are managed on an independent MONITOR_INTERVAL_SEC clock, including while
+    the (slow, yfinance-backed) scan is running.
     """
     print("\n" + "=" * 60)
     print("  IV RANK BOT  -  Strategy 2  -  STARTING")
@@ -1530,11 +2074,12 @@ def run():
         print("  [!]  MOCK_MODE - no real orders will be placed")
     print("=" * 60)
 
-    # Resolve any in-flight orders from a prior crash before reconciling state.
+    # Resolve any in-flight orders from a prior crash, and book fills that
+    # belong to IV-rank constructions, before reconciling state.
     try:
-        for r in recover_pending_orders():
-            if r.ok and r.filled_qty > 0:
-                print(f"[IVRank] Recovered fill from prior session: {r.tag} — {r.reason}")
+        n = apply_recovered_fills(recover_pending_orders())
+        if n:
+            print(f"[IVRank] Applied {n} recovered fill(s) to construction records")
     except StateCorruption as e:
         # Must precede the catch-all: an unreadable pending ledger means we
         # cannot know what is in flight at the broker.
@@ -1542,43 +2087,50 @@ def run():
     except Exception as e:
         print(f"[IVRank] Pending-order recovery failed (non-fatal): {e}")
 
-    # Drop IV-rank positions closed at the broker while we were down.
+    # Confirm uncertain constructions and drop what closed while we were down.
     try:
         n = reconcile_iv_positions()
         if n:
-            print(f"[IVRank] Reconciled {n} stale IV-rank position(s) against broker")
+            print(f"[IVRank] Reconciled {n} IV-rank record(s) against broker")
     except Exception as e:
         print(f"[IVRank] IV position reconciliation failed (non-fatal): {e}")
+
+    # Adopt / classify anything at the broker no book owns.
+    try:
+        import orphan_reconciler
+        print(f"[IVRank] Orphan reconciliation: {orphan_reconciler.reconcile_cycle()}")
+    except Exception as e:
+        print(f"[IVRank] Orphan reconciliation failed (non-fatal): {e}")
 
     # Reconcile P&L and halt flag from broker in case of a prior crash today.
     reconcile_from_broker()
 
+    scheduler = MonitorScheduler(_manage_positions, MONITOR_INTERVAL_SEC, name="iv_rank_monitor")
     while True:
         try:
             now = now_est()    # tz-aware, US/Eastern
             if now.weekday() >= 5:
-                print("[IVRank] Weekend - sleeping 1h")
                 beat("iv_rank_bot", status="idle")
-                time.sleep(3600)
+                scheduler.sleep(3600)
                 continue
 
             # Weekday+window AND the broker clock (holidays / half-days).
             if not is_market_session_open(9, 35, 15, 30, now):
-                print("[IVRank] Market closed - sleeping 60s")
                 beat("iv_rank_bot", status="idle")
-                time.sleep(60)
+                scheduler.sleep(60)
                 continue
 
             beat("iv_rank_bot", status="scanning")
 
             # Manage exits on existing positions BEFORE opening new ones.
-            monitor_iv_rank_positions()
+            scheduler.run_now()
 
-            setups = run_iv_rank_scan(output_csv=False)
+            setups = run_iv_rank_scan(output_csv=False, progress_cb=scheduler.tick)
             trades = 0
             for setup in setups[:2]:   # Max 2 IV trades per cycle
                 if execute_iv_rank_trade(setup):
                     trades += 1
+                scheduler.tick()
 
             print(f"\n[IVRank] Cycle done | Trades: {trades} | "
                   f"Sleeping {SCAN_INTERVAL_SEC}s\n")
@@ -1588,10 +2140,10 @@ def run():
             break
         except Exception as e:
             print(f"[IVRank] Error: {e} - retrying in 60s")
-            time.sleep(60)
+            scheduler.sleep(60)
             continue
 
-        time.sleep(SCAN_INTERVAL_SEC)
+        scheduler.sleep(SCAN_INTERVAL_SEC)
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ try:
     from user_config import KNOWN_STRATEGIES as _KNOWN
     KNOWN_STRATEGIES = set(_KNOWN)
 except Exception:   # keep usable even if user_config is unavailable
-    KNOWN_STRATEGIES = {"catalyst_long_call", "iv_rank", "hft_intraday", "pead", "bounce"}
+    KNOWN_STRATEGIES = {"catalyst_long_call", "iv_rank", "hft_intraday", "pead", "bounce", "vwap_fade"}
 
 CONTROL_FILE = "control_state.json"
 
@@ -46,9 +46,13 @@ def _default() -> dict:
     return {"manual_halt": False, "halt_reason": "", "paused_strategies": []}
 
 
-def load_control() -> dict:
-    """Current control state, normalized + sanitized. Defaults when no file."""
-    st = read_json(CONTROL_FILE, default=None)
+def load_control(strict: bool = False) -> dict:
+    """Current control state, normalized + sanitized. Defaults when no file.
+
+    strict=True raises StateCorruption when the file exists but can't be
+    parsed, instead of quietly returning the no-halt default.
+    """
+    st = read_json(CONTROL_FILE, default=None, strict=strict)
     out = _default()
     if isinstance(st, dict):
         out["manual_halt"] = bool(st.get("manual_halt", False))
@@ -134,12 +138,17 @@ def flatten(reason: str = "manual") -> dict:
 def control_block_reason(strategy: str | None) -> str | None:
     """
     Reject reason if the bot is manually halted or `strategy` is paused, else None.
-    FAILS OPEN — a missing/unreadable control file never blocks trading.
+
+    A MISSING control file means "no halt" (first run). An UNREADABLE one
+    blocks new entries: it may be exactly the file that holds an operator's
+    manual halt, and reading it as the default would silently lift that halt.
+    Exit management does not consult this function, so blocking here never
+    strands an open position.
     """
     try:
-        st = load_control()
-    except Exception:
-        return None
+        st = load_control(strict=True)
+    except Exception as e:
+        return f"Control state unreadable ({e}) — new entries blocked until it is fixed"
     if st.get("manual_halt"):
         return f"Manually halted ({st.get('halt_reason') or 'manual'})"
     if strategy and strategy in (st.get("paused_strategies") or []):

@@ -273,6 +273,14 @@ def build_positions_data() -> tuple[list[dict], int]:
     try:
         broker_positions = get_open_positions()
         tracked_symbols  = set(tracked.keys())
+        # Who (if anyone) actually exit-manages each broker position. The old
+        # label "Watching" was shown for everything, including positions no
+        # exit manager owned at all.
+        try:
+            from orphan_reconciler import management_status, held_symbols, _active_adopted
+            _owned, _adopted = held_symbols(), _active_adopted()
+        except Exception:
+            management_status, _owned, _adopted = None, {}, {}
 
         for pos in broker_positions:
             symbol   = pos.get("symbol", "")
@@ -320,7 +328,10 @@ def build_positions_data() -> tuple[list[dict], int]:
                 "current_price": current_price,
                 "pnl_pct":       pnl_pct,
                 "pnl_dollar":    pnl_dollar,
-                "exit_trigger":  "Watching",
+                "exit_trigger":  (management_status(symbol, _owned, _adopted)[1]
+                                  if management_status else "Management status unknown"),
+                "management":    (management_status(symbol, _owned, _adopted)[0]
+                                  if management_status else "unknown"),
                 "earnings_date": None,
                 "source":        "broker",
                 "opt_type":      parsed["type"],
@@ -759,10 +770,16 @@ def build_strategy_panel(equity: float, closed_trades: list[dict],
 
     # Realized stats per strategy from the closed-trade journal.
     stats: dict[str, dict] = {}
+    from analytics_metrics import trade_outcome
     for t in closed_trades:
-        s = stats.setdefault(t.get("strategy", "unknown"), {"trades": 0, "wins": 0, "pnl": 0.0})
-        p = float(t.get("pnl_dollar", 0) or 0)
+        s = stats.setdefault(t.get("strategy", "unknown"),
+                             {"trades": 0, "wins": 0, "pnl": 0.0, "known": 0, "unknown": 0})
         s["trades"] += 1
+        if trade_outcome(t) == "unknown":
+            s["unknown"] = s.get("unknown", 0) + 1      # never a win, never $0
+            continue
+        p = float(t.get("pnl_dollar") or 0)
+        s["known"] = s.get("known", 0) + 1
         s["pnl"]    += p
         if p > 0:
             s["wins"] += 1
@@ -781,7 +798,7 @@ def build_strategy_panel(equity: float, closed_trades: list[dict],
 
         cap = equity * STRATEGY_ALLOCATION_PCT.get(key, 0)
         dep = float(deployed.get(key, 0.0))
-        st  = stats.get(key, {"trades": 0, "wins": 0, "pnl": 0.0})
+        st  = stats.get(key, {"trades": 0, "wins": 0, "pnl": 0.0, "known": 0, "unknown": 0})
         strategies.append({
             "key": key, "name": name,
             "positions": positions_by_strategy.get(key, 0),
@@ -790,8 +807,9 @@ def build_strategy_panel(equity: float, closed_trades: list[dict],
             "alloc_pct": round(STRATEGY_ALLOCATION_PCT.get(key, 0) * 100),
             "usage_pct": round(dep / cap * 100) if cap > 0 else 0,
             "trades":    st["trades"],
-            "win_rate":  round(st["wins"] / st["trades"] * 100) if st["trades"] else 0,
-            "pnl":        round(st["pnl"], 2),     # realized
+            "win_rate":  round(st["wins"] / st["known"] * 100) if st.get("known") else 0,
+            "unknown_outcomes": st.get("unknown", 0),
+            "pnl":        round(st["pnl"], 2),     # realized, KNOWN outcomes only
             "unrealized": unreal.get(key, 0.0),    # open mark-to-market
         })
 

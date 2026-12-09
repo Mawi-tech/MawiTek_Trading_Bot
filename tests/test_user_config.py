@@ -141,10 +141,10 @@ def test_get_position_size_is_tiered():
 
 
 def _stub_checks(monkeypatch, equity, positions=0):
-    monkeypatch.setattr(rm, "get_account_balance", lambda: {"total_equity": equity})
+    monkeypatch.setattr(rm, "get_account_balance", lambda **k: {"total_equity": equity})
     monkeypatch.setattr(rm, "check_daily_loss_limit", lambda eq: (False, 0.0))
-    monkeypatch.setattr(rm, "is_already_in_position", lambda t: False)
-    monkeypatch.setattr(rm, "concentration_reject", lambda t: None)
+    monkeypatch.setattr(rm, "is_already_in_position", lambda t, *a, **k: False)
+    monkeypatch.setattr(rm, "concentration_reject", lambda t, **k: None)
     monkeypatch.setattr(rm, "_strategy_budget", lambda strat, eq, b: (b, None))
     monkeypatch.setattr(rm, "count_positions_by_type", lambda tt: positions)
     monkeypatch.setattr(mr, "is_bear_market", lambda: False)

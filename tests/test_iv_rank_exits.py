@@ -116,19 +116,23 @@ def test_condor_stop_loss(monkeypatch):
     assert exit_now and "stop" in reason.lower()
 
 
+def _q(bid, ask):
+    return {"bid": bid, "ask": ask, "mid": (bid + ask) / 2}
+
+
 def test_cost_to_close_generalizes_to_four_legs(monkeypatch):
-    # Σ shorts − Σ longs, priced via _leg_mid
-    quotes = {"SP": 0.60, "LP": 0.10, "SC": 0.55, "LC": 0.05}
-    monkeypatch.setattr(ivr, "_leg_mid", lambda sym, u, e: quotes[sym])
+    # EXECUTABLE cost: buy shorts back at the ask, sell longs at the bid.
+    quotes = {"SP": _q(0.55, 0.65), "LP": _q(0.10, 0.12), "SC": _q(0.50, 0.60), "LC": _q(0.05, 0.07)}
+    monkeypatch.setattr(ivr, "_leg_quote", lambda sym, u, e: quotes[sym])
     cost = ivr._spread_cost_to_close(_condor_pos())
-    # (0.60 + 0.55) - (0.10 + 0.05) = 1.00
-    assert cost == 1.00
+    # (0.65 + 0.60) - (0.10 + 0.05) = 1.10  (the midpoint mark would say 1.00)
+    assert cost == 1.10
 
 
 def test_cost_to_close_none_when_short_unpriced(monkeypatch):
-    # A short leg with no quote → can't act, return None
-    quotes = {"SP": 0.0, "LP": 0.10, "SC": 0.55, "LC": 0.05}
-    monkeypatch.setattr(ivr, "_leg_mid", lambda sym, u, e: quotes[sym])
+    # A short leg with no ask → can't act, return None
+    quotes = {"SP": _q(0.0, 0.0), "LP": _q(0.10, 0.12), "SC": _q(0.50, 0.60), "LC": _q(0.05, 0.07)}
+    monkeypatch.setattr(ivr, "_leg_quote", lambda sym, u, e: quotes[sym])
     assert ivr._spread_cost_to_close(_condor_pos()) is None
 
 

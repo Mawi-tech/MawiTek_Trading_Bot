@@ -29,7 +29,6 @@ Auditing:
     can show what the setup looked like at entry months later.
 """
 
-import time
 import datetime
 
 from options_scanner import run_options_scanner
@@ -313,6 +312,26 @@ def run():
     # or restart mid-session — they get rebuilt from live equity.
     reconcile_from_broker()
 
+    # Retired strategy: no new entries, but any open catalyst position is still
+    # managed — on its own clock, not only between scans — and every process
+    # takes part in orphan reconciliation.
+    import orphan_reconciler
+    from monitor_scheduler import MonitorScheduler
+    try:
+        print(f"[Executor] Orphan reconciliation: {orphan_reconciler.reconcile_cycle()}")
+    except Exception as e:
+        print(f"[Executor] Orphan reconciliation failed (non-fatal): {e}")
+
+    def _manage():
+        if is_market_hours():
+            monitor_positions()
+        try:
+            orphan_reconciler.maybe_reconcile()
+        except Exception as e:
+            print(f"[Executor] orphan reconcile failed (non-fatal): {e}")
+
+    scheduler = MonitorScheduler(_manage, 60, name="catalyst_monitor")
+
     while True:
         market_open = is_market_hours()
         try:
@@ -339,7 +358,7 @@ def run():
             # Step 1: Monitor and manage exits on open positions — only while the
             # market is open (closing on stale/crossed after-hours quotes is risky).
             if market_open:
-                monitor_positions()
+                scheduler.run_now()
 
             # Step 2: Scan for new setups (rotates through the liquid universe;
             # own rotation_key so it sweeps independently of the other scanners)
@@ -448,10 +467,10 @@ def run():
             print(f"\n[Executor] Unexpected error: {e}")
             write_dashboard_state(setups=[], bot_status="error", account_mode=ACCOUNT_MODE)
             print("[Executor] Continuing after 60s...")
-            time.sleep(60)
+            scheduler.sleep(60)
             continue
 
-        time.sleep(SCAN_INTERVAL_SECONDS if market_open else CLOSED_SCAN_INTERVAL_SECONDS)
+        scheduler.sleep(SCAN_INTERVAL_SECONDS if market_open else CLOSED_SCAN_INTERVAL_SECONDS)
 
 
 if __name__ == "__main__":

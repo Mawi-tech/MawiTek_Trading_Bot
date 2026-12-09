@@ -75,8 +75,8 @@ TIER_PRESETS: dict[str, dict] = {
         "risk_per_trade_pct":    0.03,
         "max_position_size_pct": 0.05,
         "daily_loss_limit_pct":  0.05,
-        "max_swing_positions":   8,
-        "max_day_positions":     5,
+        "max_swing_positions":   15,
+        "max_day_positions":     10,
         # catalyst_long_call retired (negative-EV). hft_intraday is back after the
         # theta-honest backtest validated the 3/50 config on two samples (it runs
         # at the tighter confluence now — see hft_scanner). Mirrors risk_manager.

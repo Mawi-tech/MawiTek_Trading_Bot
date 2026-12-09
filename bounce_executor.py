@@ -12,9 +12,11 @@ Exits (checked every cycle):
     - Time stop:   held > MAX_HOLD_DAYS (exit before the downtrend resumes)
     - DTE floor:   close when <= MIN_DTE_EXIT days to expiry
 
-Strategy tag: "bounce" (a SWING strategy, but short-held). It is EXEMPT from the
-bear-market risk throttle (its edge is strongest in bear regimes), so it trades
-at full size — see risk_manager.BEAR_THROTTLE_EXEMPT.
+Strategy tag: "bounce" (a SWING strategy, but short-held). It is exempt from the
+bear-market SIZE throttle (see risk_manager.BEAR_THROTTLE_EXEMPT) but NOT from
+the account-level halts: the daily-loss halt, the drawdown governor and the
+operator halt apply to it like every other strategy. (It used to bypass the
+drawdown governor and could keep opening risk through a deep drawdown.)
 
 Run:
     python bounce_executor.py
@@ -23,7 +25,6 @@ Run:
 
 import argparse
 import datetime
-import time
 
 from bounce_scanner import run_bounce_scan, MIN_SETUP_SCORE
 from universe import scan_csv
@@ -31,14 +32,17 @@ import exit_manager
 import position_book as _pb
 from tradier_client import (
     get_options_expirations, get_options_chain, get_quote,
-    get_open_positions, get_option_mid, MOCK_MODE,
+    get_open_positions, get_open_orders, MOCK_MODE,
 )
 from order_manager import place_and_confirm, recover_pending_orders
+import data_quality
+import single_leg_exec as sle
+import orphan_reconciler
+from monitor_scheduler import MonitorScheduler
 from state_io import StateCorruption, abort_on_corruption
 from risk_manager import pre_trade_check, size_contracts, record_trade, reconcile_from_broker
 from position_manager import days_until_expiry
-from trade_journal import record_closed_trade
-from decision_log import log_decision, ACTION_TRADED, ACTION_REJECTED, ACTION_EXITED
+from decision_log import log_decision, ACTION_TRADED, ACTION_REJECTED
 from logger import get_logger, log_trade
 from heartbeat import beat
 from utils import now_est, today_est, parse_isodt, spread_pct as _spread_pct, is_market_session_open
@@ -79,6 +83,9 @@ MARKET_CLOSE_H, MARKET_CLOSE_M = 15, 55
 
 BOUNCE_STATE_FILE   = "bounce_positions.json"
 
+# Positions are checked on their own clock, independent of the scan cadence.
+MONITOR_INTERVAL_SEC = 60
+
 
 # ─── Position State ────────────────────────────────────────────────────────────
 
@@ -105,7 +112,10 @@ def _update_position(option_symbol: str, **fields) -> None:
 
 
 def reconcile_bounce_positions() -> int:
-    """Drop locally-tracked positions no longer open at the broker."""
+    """
+    Reduce/drop locally-tracked positions the broker no longer holds; the
+    missing quantity is journaled closed_externally with an UNKNOWN exit price.
+    """
     local = _load_positions()
     if not local or MOCK_MODE:
         return 0
@@ -113,30 +123,38 @@ def reconcile_bounce_positions() -> int:
         # strict=True → a failed broker read raises instead of returning [],
         # so a transient outage can't make us journal every open position as
         # closed_externally and orphan it from exit management.
-        broker_syms = {p.get("symbol") for p in get_open_positions(strict=True) if p.get("symbol")}
+        broker_pos = get_open_positions(strict=True)
     except Exception as e:
         log.warning("reconcile_bounce_positions: could not query broker: %s", e)
         return 0
 
-    stale = [p for p in local if p.get("option_symbol") not in broker_syms]
-    for pos in stale:
+    n = 0
+    for pos in local:
         sym = pos.get("option_symbol", "")
-        log.info("Stale bounce position %s not at broker — journaling closed_externally", sym)
-        entry_price = float(pos.get("entry_price", 0) or 0)
-        try:
-            record_closed_trade(
-                option_symbol=sym, underlying=pos.get("underlying", ""),
-                entry_price=entry_price, exit_price=entry_price,
-                quantity=int(pos.get("quantity", 0) or 0),
-                expiration=pos.get("expiration", ""), entry_time=pos.get("entry_time"),
-                exit_reason="closed_externally", setup_score=pos.get("setup_score"),
-                signals={"signal": "capitulation_bounce", "conviction": pos.get("conviction")},
-                strategy="bounce",
-            )
-        except Exception as e:
-            log.error("Failed to journal stale bounce position %s: %s", sym, e)
-        _remove_position(sym)
-    return len(stale)
+        held = max(0, sle._broker_qty(broker_pos, sym))
+        book = int(pos.get("quantity", 0) or 0)
+        if held >= book:
+            continue
+        log.info("Bounce position %s: broker holds %d of %d — journaling the rest closed_externally",
+                 sym, held, book)
+        if held == 0:
+            _remove_position(sym)
+        else:
+            _update_position(sym, quantity=held)
+        sle.journal_outcome(pos, sle.CloseOutcome("closed_externally", external_qty=book - held),
+                            "closed_externally", "bounce", signals=_signals(pos),
+                            contract_label=_contract_label(pos), log=log)
+        n += 1
+    return n
+
+
+def _signals(pos: dict) -> dict:
+    return {"signal": "capitulation_bounce", "conviction": pos.get("conviction"),
+            "event_move": pos.get("event_move")}
+
+
+def _contract_label(pos: dict) -> str:
+    return f"${float(pos.get('strike', 0) or 0):.0f}C"
 
 
 # ─── Option Selection (short-dated ATM calls) ──────────────────────────────────
@@ -194,19 +212,21 @@ def select_bounce_call(ticker: str, budget: float) -> dict | None:
 # ─── Position Monitor ──────────────────────────────────────────────────────────
 
 def monitor_bounce_positions():
-    """Check each open bounce against TP / SL / time / DTE and close as needed."""
+    """
+    Check each open bounce against a sticky exit, then DTE / time (no quote
+    needed), then TP / SL measured at the BID — and close as needed.
+    """
     positions = _load_positions()
     if not positions:
         return
 
     to_close: list[tuple[dict, str]] = []
     to_scale: list[tuple[dict, int]] = []
-    peaks_dirty = False
+    dirty = False
     for pos in positions:
-        entry_price = float(pos.get("entry_price", 0) or 0)
-        if entry_price <= 0:
+        if pos.get("pending_exit"):
+            to_close.append((pos, pos["pending_exit"]))
             continue
-
         if days_until_expiry(pos.get("expiration", "")) <= MIN_DTE_EXIT:
             to_close.append((pos, "dte_exit"))
             continue
@@ -217,18 +237,25 @@ def monitor_bounce_positions():
                 to_close.append((pos, "time_stop"))
                 continue
         except Exception:
-            pass
+            to_close.append((pos, "time_stop_unknown_entry_time"))
+            continue
 
         if MOCK_MODE:
             continue
-        mid = get_option_mid(pos["option_symbol"], pos.get("underlying", ""), pos.get("expiration", ""))
-        if mid <= 0:
+        entry_price = float(pos.get("entry_price") or 0)
+        if entry_price <= 0:
+            continue                      # no confirmed entry price: time/DTE rules only
+        chain = get_options_chain(pos.get("underlying", ""), pos.get("expiration", ""))
+        contract = next((c for c in chain if c.get("symbol") == pos["option_symbol"]), None)
+        pnl_pct = sle.liquidation_pnl_frac(contract, entry_price)
+        if pnl_pct is None:
             continue
-        pnl_pct = (mid - entry_price) / entry_price
+        bid, ask = float(contract.get("bid", 0) or 0), float(contract.get("ask", 0) or 0)
+        pos["last_mark"] = round((bid + ask) / 2, 4) if ask > 0 else bid
 
         # Trailing stop + scale-out on top of the fixed TP/SL.
         peak = exit_manager.update_peak(pos, pnl_pct)
-        peaks_dirty = True
+        dirty = True
         scale_qty = exit_manager.scale_out_quantity(pos, pnl_pct, exit_manager.BOUNCE_EXIT)
         if scale_qty > 0:
             to_scale.append((pos, scale_qty))
@@ -241,7 +268,7 @@ def monitor_bounce_positions():
         elif pnl_pct <= -STOP_LOSS_PCT:
             to_close.append((pos, "stop_loss"))
 
-    if peaks_dirty:
+    if dirty:
         _save_positions(positions)
     for pos, qty in to_scale:
         _close_position(pos, "scale_out", close_qty=qty)
@@ -250,67 +277,19 @@ def monitor_bounce_positions():
 
 
 def _close_position(pos: dict, reason: str, close_qty: int | None = None):
-    option_symbol = pos["option_symbol"]
-    underlying    = pos.get("underlying", "")
-    entry_price   = float(pos.get("entry_price", 0) or 0)
-    quantity      = int(pos.get("quantity", 0) or 0)
-    qty_to_close  = quantity if close_qty is None else max(1, min(int(close_qty), quantity))
-    partial       = qty_to_close < quantity
-
-    log.info("Closing %s x%d%s — reason: %s", option_symbol, qty_to_close,
-             " (scale-out)" if partial else "", reason)
-    fill = place_and_confirm(
-        symbol=underlying, option_symbol=option_symbol, side="sell_to_close",
-        quantity=qty_to_close, order_type="market", strategy="bounce",
-        fallback_price=entry_price, timeout=30.0,
+    log.info("Closing %s%s — reason: %s", pos["option_symbol"],
+             f" x{close_qty} (scale-out)" if close_qty else "", reason)
+    outcome = sle.close_position(
+        BOUNCE_STATE_FILE, pos, reason, "bounce", close_qty=close_qty,
+        place_fn=place_and_confirm, positions_fn=get_open_positions,
+        orders_fn=get_open_orders, mock=MOCK_MODE, timeout=30.0, log=log,
     )
-    if not (fill.ok and fill.filled_qty > 0):
-        log.error("Close did NOT fill for %s: %s — will retry next cycle", option_symbol, fill.reason)
-        return
-
-    closed_qty = int(fill.filled_qty)
-    remaining  = quantity - closed_qty
-    if remaining > 0:
-        _update_position(option_symbol, quantity=remaining, scaled_out=True)
-    else:
-        _remove_position(option_symbol)
-    exit_price = float(fill.avg_fill_price) if fill.avg_fill_price > 0 else entry_price
-    pnl_pct = ((exit_price - entry_price) / entry_price * 100) if entry_price > 0 else 0
-    pnl_dollar = round((exit_price - entry_price) * closed_qty * 100, 2)
-    quantity = closed_qty   # journal/log the closed slice below
-    log.info("Closed %s x%d | %s | P&L %+.1f%% ($%+.2f)%s", option_symbol, closed_qty,
-             reason, pnl_pct, pnl_dollar, f" | {remaining} left running" if remaining > 0 else "")
-
-    log_decision(
-        ticker=underlying, action=ACTION_EXITED, strategy="bounce",
-        reason=reason,
-        extras={"option_symbol": option_symbol,
-                "entry_price": entry_price, "exit_price": round(exit_price, 4),
-                "pnl_pct": round(pnl_pct, 2), "pnl_dollar": pnl_dollar},
-        force=True,
-    )
-
-    try:
-        record_closed_trade(
-            option_symbol=option_symbol, underlying=underlying, entry_price=entry_price,
-            exit_price=exit_price, quantity=quantity, expiration=pos.get("expiration", ""),
-            entry_time=pos.get("entry_time"), exit_reason=reason, setup_score=pos.get("setup_score"),
-            signals={"signal": "capitulation_bounce", "conviction": pos.get("conviction"),
-                     "event_move": pos.get("event_move")},
-            strategy="bounce",
-        )
-    except Exception as e:
-        log.error("Failed to journal bounce close for %s: %s", option_symbol, e)
-
-    try:
-        from event_notifier import notify_position_closed
-        notify_position_closed(
-            ticker=underlying, contract=f"${pos.get('strike', 0):.0f}C",
-            pnl_dollar=pnl_dollar, pnl_pct=pnl_pct, reason=reason, strategy="bounce",
-            entry_time=pos.get("entry_time"),
-        )
-    except Exception as e:
-        log.warning("notify_position_closed failed: %s", e)
+    if outcome.status in ("deferred", "waiting", "failed"):
+        log.error("Close of %s not completed (%s: %s) — exit stays pending, retrying",
+                  pos["option_symbol"], outcome.status, outcome.reason)
+    sle.journal_outcome(pos, outcome, reason, "bounce", signals=_signals(pos),
+                        contract_label=_contract_label(pos), log=log)
+    return outcome
 
 
 # ─── Trade Entry ───────────────────────────────────────────────────────────────
@@ -376,34 +355,41 @@ def execute_bounce_trade(setup: dict) -> bool:
     log.info("Placing %s | %s $%.0fC %s (%dDTE) x%d @ $%s", order_type, ticker, strike,
              expiration, dte, quantity, limit_price or "mkt")
 
-    fill = place_and_confirm(
-        symbol=ticker, option_symbol=option_symbol, side="buy_to_open",
-        quantity=quantity, order_type=order_type, price=limit_price, strategy="bounce",
-        fallback_price=mid_price, timeout=30.0,
+    def _book(fill, fresh):
+        _add_position({
+            "option_symbol": option_symbol, "underlying": ticker, "expiration": expiration,
+            "strike": strike, "option_type": "call", "direction": "bullish",
+            "entry_price": (float(fill.avg_fill_price)
+                            if fill.price_source == "broker" and fill.avg_fill_price > 0 else None),
+            "entry_price_source": fill.price_source, "quantity": int(fill.filled_qty),
+            # ET-anchored, tz-aware so monitor_bounce_positions can subtract directly.
+            "entry_time": now_est().isoformat(), "setup_score": score,
+            "conviction": conviction, "dte": dte, "event_move": setup.get("event_move"),
+            "order_id": fill.order_id,
+            "provenance": {**data_quality.label(),
+                           "entry_quote_age_sec": data_quality.quote_age_seconds(fresh)},
+        })
+
+    fill, why = sle.guarded_entry(
+        ticker=ticker, strategy="bounce", contract=contract, quantity=quantity,
+        limit_price=limit_price, order_type=order_type, stop_loss_pct=STOP_LOSS_PCT,
+        place_fn=place_and_confirm, chain_fn=get_options_chain, book_fn=_book,
+        timeout=30.0, log=log,
     )
-    if not (fill.ok and fill.filled_qty > 0):
-        log.error("Order did NOT fill for %s: %s", ticker, fill.reason)
+    if fill is None or not (fill.ok and fill.filled_qty > 0):
+        status = fill.status if fill is not None else "not_submitted"
+        log.error("Order did NOT fill for %s: %s", ticker, why)
         log_trade({"strategy": "bounce", "ticker": ticker, "approved": False,
-                   "reason": f"order_not_filled: {fill.reason}", "option_symbol": option_symbol})
+                   "reason": f"order_not_filled: {why}", "option_symbol": option_symbol})
         log_decision(
             ticker=ticker, action=ACTION_REJECTED, strategy="bounce",
-            reason=f"order not filled ({fill.status}): {fill.reason}", score=score,
+            reason=f"order not filled ({status}): {why}", score=score,
             extras={"option_symbol": option_symbol, "limit_price": limit_price},
         )
         return False
 
-    fill_price = float(fill.avg_fill_price) if fill.avg_fill_price > 0 else mid_price
+    fill_price = float(fill.avg_fill_price or 0)
     filled_qty = int(fill.filled_qty)
-
-    _add_position({
-        "option_symbol": option_symbol, "underlying": ticker, "expiration": expiration,
-        "strike": strike, "option_type": "call", "direction": "bullish",
-        "entry_price": fill_price, "quantity": filled_qty,
-        # ET-anchored, tz-aware so monitor_bounce_positions can subtract directly.
-        "entry_time": now_est().isoformat(), "setup_score": score,
-        "conviction": conviction, "dte": dte, "event_move": setup.get("event_move"),
-        "order_id": fill.order_id,
-    })
     record_trade(ticker)
     log.info("Bounce OPEN | %s $%.0fC x%d @ $%.2f | %dDTE | %s",
              ticker, strike, filled_qty, fill_price, dte, conviction)
@@ -471,9 +457,9 @@ def run():
     log.info("=" * 50)
 
     try:
-        for r in recover_pending_orders():
-            if r.ok and r.filled_qty > 0:
-                log.info("Recovered fill from prior session: %s", r.tag)
+        n = sle.book_recovered_fills(recover_pending_orders(), "bounce", BOUNCE_STATE_FILE, log=log)
+        if n:
+            log.warning("Booked %d bounce fill(s) recovered from the previous session", n)
     except StateCorruption as e:
         # Must precede the catch-all: an unreadable pending ledger means we
         # cannot know what is in flight at the broker.
@@ -488,7 +474,25 @@ def run():
     except Exception as e:
         log.warning("Bounce reconciliation failed (non-fatal): %s", e)
 
+    try:
+        log.info("Orphan reconciliation: %s", orphan_reconciler.reconcile_cycle())
+    except Exception as e:
+        log.warning("Orphan reconciliation failed (non-fatal): %s", e)
+
     reconcile_from_broker()
+
+    # Exits run on their own clock while the market is open — during scans and
+    # during the long sleep between scans.
+    def _monitor_if_open():
+        if _is_market_open():
+            monitor_bounce_positions()
+        try:
+            orphan_reconciler.maybe_reconcile()
+        except Exception as e:
+            log.warning("orphan reconcile failed (non-fatal): %s", e)
+
+    scheduler = MonitorScheduler(_monitor_if_open, MONITOR_INTERVAL_SEC,
+                                 name="bounce_monitor", logger=log)
 
     while True:
         market_open = _is_market_open()
@@ -505,14 +509,15 @@ def run():
 
             # 1) manage open positions (only while the market is open)
             if market_open:
-                monitor_bounce_positions()
+                scheduler.run_now()
 
             # 2) scan for new bounces (returns [] unless bear regime; rotates the
             # liquid universe with its own offset)
             setups = run_bounce_scan(csv_path=scan_csv(),
                                      universe_limit=SCAN_UNIVERSE_LIMIT,
                                      min_score=MIN_SCAN_SCORE,
-                                     rotation_key="bounce")
+                                     rotation_key="bounce",
+                                     progress_cb=scheduler.tick)
 
             # Share with the dashboard setups card + alert subscribers
             # (swing candidates). Best-effort — never blocks trading.
@@ -547,10 +552,10 @@ def run():
             break
         except Exception as e:
             log.exception("Error in main loop: %s — retry in 60s", e)
-            time.sleep(60)
+            scheduler.sleep(60)
             continue
 
-        time.sleep(SCAN_INTERVAL_SEC if market_open else CLOSED_SCAN_INTERVAL_SEC)
+        scheduler.sleep(SCAN_INTERVAL_SEC if market_open else CLOSED_SCAN_INTERVAL_SEC)
 
 
 if __name__ == "__main__":

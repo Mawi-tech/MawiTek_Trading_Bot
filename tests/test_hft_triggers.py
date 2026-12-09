@@ -295,15 +295,17 @@ def test_bidirectional_aligned_bearish_scores_high(monkeypatch):
     assert hs.score_hft_setup(signals, direction="bearish") >= 60
 
 
-def test_legacy_scoring_ignores_direction(monkeypatch):
-    monkeypatch.setattr(hs, "ENABLE_BIDIRECTIONAL_SIGNALS", False)
-    # In long-only mode the bullish scores still count for a bearish setup
-    # (legacy behavior preserved — direction filtering is bidirectional-only).
-    # Three core signals so the setup clears the confluence floor.
+def test_confluence_requires_agreeing_direction_in_both_modes(monkeypatch):
+    # Bullish indicators must never supply the confluence for a bearish (put)
+    # setup — with the bidirectional feature flag OFF as well as ON. The old
+    # long-only behaviour counted them regardless of direction.
     signals = {"vwap": {"score": 60, "direction": "bullish"},
                "orb": {"score": 50, "direction": "bullish"},
                "spike": {"score": 40, "direction": "bullish"}, "trend": {}}
-    assert hs.score_hft_setup(signals, direction="bearish") > 0
+    for flag in (False, True):
+        monkeypatch.setattr(hs, "ENABLE_BIDIRECTIONAL_SIGNALS", flag)
+        assert hs.score_hft_setup(signals, direction="bearish") == 0
+        assert hs.score_hft_setup(signals, direction="bullish") > 0
 
 
 def test_conviction_high_on_bearish_trio(monkeypatch):

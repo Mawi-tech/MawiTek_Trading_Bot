@@ -675,14 +675,20 @@ def _aligned_score(sig: dict, direction: str) -> int:
     """
     The score a signal contributes to a setup of the given direction.
 
-    In bidirectional mode a directional signal only counts when its own
-    direction agrees with the setup (or it is directionless) — a bearish signal
-    never pads a bullish setup and vice-versa. In long-only (legacy) mode every
-    signal's score counts regardless of direction, exactly as before.
+    A directional signal only counts when its own direction agrees with the
+    setup (or it is directionless) — a bearish signal never pads a bullish
+    setup and vice-versa — in BOTH modes.
+
+    (Long-only mode used to count every signal regardless of direction. Since
+    resolve_direction can still make a setup bearish from an ORB/range
+    breakdown, a bullish VWAP reclaim + up-bar volume spike could supply the
+    confluence for a PUT entry. With direction agreement enforced, a bearish
+    setup in long-only mode can only draw on the detectors that emit bearish
+    signals there — ORB and range — so it rarely reaches the confluence floor.
+    That is the intended consequence: those bearish setups were never
+    confirmed by agreeing indicators.)
     """
     score = sig.get("score", 0)
-    if not ENABLE_BIDIRECTIONAL_SIGNALS:
-        return score
     return score if sig.get("direction", "none") in (direction, "none") else 0
 
 
@@ -911,11 +917,14 @@ def run_hft_scan(
     interval: str = DEFAULT_INTERVAL,
     min_score: int = MIN_SIGNAL_SCORE,
     rotation_key: str | None = None,
+    progress_cb=None,
 ) -> list[dict]:
     """
     Full intraday scan pipeline.
 
-    Returns a list of setup dicts sorted by score descending.
+    Returns a list of setup dicts sorted by score descending. `progress_cb`,
+    if given, is called before each ticker (the executor passes its monitor
+    scheduler's tick so exits never wait for a whole scan).
     """
     print("\n" + "=" * 60)
     print("  HFT INTRADAY SCANNER  —  Strategy 3")
@@ -933,6 +942,8 @@ def run_hft_scan(
 
     results = []
     for ticker in liquid:
+        if progress_cb:
+            progress_cb()
         setup = scan_ticker(ticker, interval=interval)
         if setup and setup["setup_score"] >= min_score:
             results.append(setup)

@@ -96,15 +96,18 @@ def _load_history() -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def record_iv(ticker: str, iv: float) -> list[float]:
+def record_iv(ticker: str, iv: float, source: str = "broker_chain_mid_iv") -> list[float]:
     """
-    Append today's IV reading for `ticker` (one per ET day — re-reads update it),
-    capped at IV_HISTORY_MAX. Returns the ticker's full IV series (oldest→newest).
+    Append today's IV reading for `ticker` (one per ET day per source — re-reads
+    update it), capped at IV_HISTORY_MAX. Returns the ticker's full IV series
+    (oldest→newest). `source` records how the IV was obtained so a rank is never
+    computed across a mix of broker greeks and model-inverted values.
     """
     hist = _load_history()
     day = today_est().isoformat()
-    rows = [r for r in hist.get(ticker, []) if isinstance(r, dict) and r.get("date") != day]
-    rows.append({"date": day, "iv": round(float(iv), 4)})
+    rows = [r for r in hist.get(ticker, []) if isinstance(r, dict)
+            and not (r.get("date") == day and r.get("source", "broker_chain_mid_iv") == source)]
+    rows.append({"date": day, "iv": round(float(iv), 4), "source": source})
     rows = rows[-IV_HISTORY_MAX:]
     hist[ticker] = rows
     try:

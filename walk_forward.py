@@ -30,7 +30,56 @@ from analytics_metrics import trade_metrics
 
 def _trade_time(t: dict) -> str:
     """Best-effort sortable timestamp for a trade record."""
-    return str(t.get("exit_time") or t.get("close_date") or t.get("date") or "")
+    return str(t.get("exit_time") or t.get("exit_date") or t.get("close_date") or t.get("date") or "")
+
+
+def prepare(trades: list[dict]) -> tuple[list[dict], list[str]]:
+    """
+    Normalize backtest rows onto the reader's fields (pnl → pnl_dollar,
+    exit_date → exit_time) and report rows that can't be evaluated. Older
+    backtests wrote `pnl` / `entry_date`, which this module used to read as
+    $0 with no timestamp — silently.
+    """
+    from backtest_schema import normalize_legacy
+    out, problems = [], []
+    for i, t in enumerate(trades):
+        n = normalize_legacy(t)
+        if n.get("pnl_dollar") is None and n.get("pnl_status") != "unknown":
+            problems.append(f"row {i}: no pnl_dollar/pnl field")
+        if not _trade_time(n):
+            problems.append(f"row {i}: no exit time — cannot be placed in time")
+        out.append(n)
+    return out, problems
+
+
+def purged_split(trades: list[dict], split: str, embargo_days: int = 0
+                 ) -> tuple[list[dict], list[dict], list[dict]]:
+    """
+    Held-out split at `split` (ISO date) WITHOUT overlapping-label leakage.
+
+      in-sample     : trades that EXITED before the split
+      out-of-sample : trades ENTERED on/after split + embargo_days
+      purged        : trades whose holding period straddles the boundary (or
+                      falls inside the embargo) — excluded from both, since
+                      their outcome depends on data from both sides.
+
+    Tune parameters on the in-sample part only; the out-of-sample figures are
+    meaningful only if they were not looked at while choosing parameters.
+    """
+    import datetime as _dt
+    cut = _dt.date.fromisoformat(split[:10])
+    oos_start = (cut + _dt.timedelta(days=embargo_days)).isoformat()
+    train, test, purged = [], [], []
+    for t in trades:
+        entry = str(t.get("entry_time") or t.get("entry_date") or "")[:10]
+        exit_ = _trade_time(t)[:10]
+        if exit_ and exit_ < split[:10]:
+            train.append(t)
+        elif entry and entry >= oos_start:
+            test.append(t)
+        else:
+            purged.append(t)
+    return train, test, purged
 
 
 def split_sequential(trades: list[dict], n_windows: int) -> list[list[dict]]:
@@ -211,6 +260,9 @@ if __name__ == "__main__":
     trades = read_json(args.trades, [])
     if not isinstance(trades, list):
         trades = trades.get("trades", []) if isinstance(trades, dict) else []
+    trades, problems = prepare(trades)
+    if problems:
+        print(f"WARNING: {len(problems)} row(s) can't be evaluated, e.g. {problems[:3]}")
     if args.strategy:
         trades = [t for t in trades if t.get("strategy") == args.strategy]
 
@@ -223,6 +275,7 @@ if __name__ == "__main__":
         backtest = read_json(args.vs, [])
         if isinstance(backtest, dict):
             backtest = backtest.get("trades", [])
+        backtest, _ = prepare(backtest)
         rep = live_vs_backtest(trades, backtest)
         print(json.dumps(rep, indent=2, default=str))
     else:

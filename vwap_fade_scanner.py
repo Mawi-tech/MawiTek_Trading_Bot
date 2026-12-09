@@ -363,6 +363,7 @@ def run_vwap_fade_scan(
     interval: str = DEFAULT_INTERVAL,
     min_score: int = 0,
     rotation_key: str | None = "vwap_fade",
+    progress_cb=None,
 ) -> list[dict]:
     """
     Full VWAP-fade scan. Returns setups sorted by score desc.
@@ -390,6 +391,8 @@ def run_vwap_fade_scan(
 
     results = []
     for ticker in liquid:
+        if progress_cb:
+            progress_cb()
         setup = scan_ticker(ticker, interval=interval)
         if setup and setup["setup_score"] >= min_score:
             results.append(setup)

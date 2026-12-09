@@ -7,7 +7,9 @@ and exits on any of:
     - Take profit: +100% on option premium (let convex winners run)
     - Stop loss:   -20% on option premium (cut losers fast)
     - Time stop:   position held > MAX_HOLD_MINUTES
-    - EOD flatten: all positions closed 15 minutes before market close
+    - EOD flatten: all positions closed EOD_FLATTEN_BEFORE_CLOSE_MIN before
+                   the session's ACTUAL close (15:15 on a normal day, 12:15 on
+                   a 13:00 half-day), retried until the broker shows them flat
 
 Uses 0-DTE or 1-DTE calls/puts (direction-matched to scanner signal).
 
@@ -24,16 +26,19 @@ import exit_manager
 import position_book as _pb
 from tradier_client import (
     get_options_expirations, get_options_chain, get_quote,
-    get_open_positions, MOCK_MODE,
+    get_open_positions, get_open_orders, MOCK_MODE,
 )
 from order_manager import place_and_confirm, recover_pending_orders
+import data_quality
+import single_leg_exec as sle
+import orphan_reconciler
+from monitor_scheduler import MonitorScheduler
 from state_io import StateCorruption, abort_on_corruption
 from risk_manager import pre_trade_check, size_contracts, record_trade, reconcile_from_broker
 from logger import get_logger, log_trade
-from trade_journal import record_closed_trade
-from decision_log import log_decision, ACTION_TRADED, ACTION_REJECTED, ACTION_EXITED
+from decision_log import log_decision, ACTION_TRADED, ACTION_REJECTED
 from heartbeat import beat
-from utils import now_est, today_est, parse_isodt, spread_pct as _spread_pct, is_market_session_open
+from utils import now_est, today_est, parse_isodt
 
 log = get_logger("hft_executor")
 
@@ -92,16 +97,64 @@ def _marketable_limit(ask: float, mid: float, buffer: float = LIMIT_BUFFER) -> f
     base = ask if ask and ask > 0 else mid
     return round(base * (1 + buffer), 2)
 
-# Market hours (EST)
-MARKET_OPEN_H       = 9
-MARKET_OPEN_M       = 35
-CLOSE_SCAN_H        = 15        # Stop opening new trades at this hour
-CLOSE_SCAN_M        = 0
-EOD_FLATTEN_H       = 15
-EOD_FLATTEN_M       = 15        # Force-close all positions at this time
+# ─── Session timing (calendar-aware) ───────────────────────────────────────────
+#
+# All intraday cutoffs are OFFSETS FROM TODAY'S ACTUAL CLOSE (market_calendar),
+# so a 13:00 half-day flattens at 12:15, not at a fixed 15:15 two hours after
+# the options stopped trading. On a normal 16:00 close these reproduce the old
+# clock times exactly (entries stop 15:00, flatten 15:15).
+#
+# The old loop treated "after 15:15" as "market closed" and `continue`d before
+# reaching its flatten branch — a 0-DTE scalp with a 60-minute rule was held
+# ~19 hours and closed down ~97% the next morning. Flatten and monitoring now
+# run on their own branch whenever the session is open.
+
+ENTRY_START_AFTER_OPEN_MIN        = 5     # 09:35 on a normal day
+NEW_ENTRY_CUTOFF_BEFORE_CLOSE_MIN = 60    # 15:00 on a normal day
+EOD_FLATTEN_BEFORE_CLOSE_MIN      = 45    # 15:15 on a normal day
+
+# Positions are checked on their own clock, independent of scan duration.
+MONITOR_INTERVAL_SEC = 15
+
+# A setup is computed from the last completed bar; entering on it more than
+# two bars later is trading on stale information.
+SIGNAL_MAX_EXTRA_AGE_SEC = 2 * 5 * 60
+
+# Kept for callers/tests that read the legacy constants.
+MARKET_OPEN_H, MARKET_OPEN_M = 9, 35
+CLOSE_SCAN_H, CLOSE_SCAN_M   = 15, 0
+EOD_FLATTEN_H, EOD_FLATTEN_M = 15, 15
 
 # State file for intraday position tracking
 HFT_STATE_FILE      = "hft_positions.json"
+
+
+def session_windows(now=None) -> dict | None:
+    """
+    Today's HFT windows, or None on a day the exchange is closed:
+        {session, open, close, entry_start, entry_cutoff, flatten_at}
+    """
+    import market_calendar
+    now = now or now_est()
+    sess = market_calendar.current_session(now)
+    if sess is None:
+        return None
+    return {
+        "session": sess,
+        "open": sess.open,
+        "close": sess.close,
+        "entry_start": sess.open + datetime.timedelta(minutes=ENTRY_START_AFTER_OPEN_MIN),
+        "entry_cutoff": sess.close - datetime.timedelta(minutes=NEW_ENTRY_CUTOFF_BEFORE_CLOSE_MIN),
+        "flatten_at": sess.close - datetime.timedelta(minutes=EOD_FLATTEN_BEFORE_CLOSE_MIN),
+    }
+
+
+def _broker_says_closed() -> bool:
+    try:
+        from tradier_client import market_open_now
+        return market_open_now() is False
+    except Exception:
+        return False
 
 
 # ─── Position State ────────────────────────────────────────────────────────────
@@ -132,14 +185,10 @@ def reconcile_hft_positions() -> int:
     """
     Verify each locally-tracked HFT position is still open at the broker.
 
-    The HFT strategy keeps its own position file (hft_positions.json) that the
-    main risk_manager reconciliation never touches. Without this, a position
-    closed outside the bot (manual close, expiry, broker auto-liquidation)
-    would linger in the local file forever — the bot would keep "monitoring"
-    a position it no longer owns and could never re-enter the underlying.
-
-    Any local position missing from the broker is journaled as
-    closed_externally and dropped from the local file.
+    Any local position the broker no longer holds is journaled as
+    closed_externally with an UNKNOWN exit price (it used to be journaled at
+    the current mid, falling back to the entry price — a fabricated breakeven)
+    and dropped from the local file.
 
     Returns the count of stale positions reconciled.
     """
@@ -147,64 +196,47 @@ def reconcile_hft_positions() -> int:
     if not local:
         return 0
 
+    # In MOCK_MODE the broker returns [] — don't nuke local state in that case.
+    if MOCK_MODE:
+        return 0
+
     try:
         # strict=True → a failed broker read raises instead of returning [],
         # so a transient outage can't make us journal every open position as
         # closed_externally and orphan it from exit management.
         broker_pos  = get_open_positions(strict=True)
-        broker_syms = {p.get("symbol") for p in broker_pos if p.get("symbol")}
     except Exception as e:
         log.warning("reconcile_hft_positions: could not query broker: %s", e)
         return 0
 
-    # In MOCK_MODE the broker returns [] — don't nuke local state in that case.
-    if MOCK_MODE:
-        return 0
+    n = 0
+    for pos in local:
+        held = sle._broker_qty(broker_pos, pos.get("option_symbol"))
+        book = int(pos.get("quantity", 0) or 0)
+        if held >= book:
+            continue
+        outcome = sle.CloseOutcome("closed_externally" if held <= 0 else "partial",
+                                   remaining=max(0, held), external_qty=book - max(0, held))
+        if held <= 0:
+            _remove_position(pos["option_symbol"])
+        else:
+            _update_position(pos["option_symbol"], quantity=held)
+        log.info("HFT position %s: broker holds %d of %d — %d closed outside the bot",
+                 pos.get("option_symbol"), max(0, held), book, outcome.external_qty)
+        sle.journal_outcome(pos, outcome, "closed_externally", "hft_intraday",
+                            signals=_signals(pos), contract_label=_contract_label(pos), log=log)
+        n += 1
+    return n
 
-    stale = [p for p in local if p.get("option_symbol") not in broker_syms]
-    for pos in stale:
-        sym = pos.get("option_symbol", "")
-        log.info("Stale HFT position %s not at broker — journaling as closed_externally", sym)
 
-        entry_price = float(pos.get("entry_price", 0) or 0)
-        # Best-effort exit mark from the chain; fall back to entry (0 P&L).
-        exit_price = entry_price
-        try:
-            chain = get_options_chain(pos.get("underlying", ""), pos.get("expiration", ""))
-            for c in chain:
-                if c.get("symbol") == sym:
-                    bid = float(c.get("bid", 0) or 0)
-                    ask = float(c.get("ask", 0) or 0)
-                    if bid > 0 and ask > 0:
-                        exit_price = round((bid + ask) / 2, 2)
-                    break
-        except Exception:
-            pass
+def _signals(pos: dict) -> dict:
+    return {"direction": pos.get("direction"), "option_type": pos.get("option_type"),
+            "strike": pos.get("strike"), "dte": pos.get("dte")}
 
-        try:
-            record_closed_trade(
-                option_symbol = sym,
-                underlying    = pos.get("underlying", ""),
-                entry_price   = entry_price,
-                exit_price    = exit_price,
-                quantity      = int(pos.get("quantity", 0) or 0),
-                expiration    = pos.get("expiration", ""),
-                entry_time    = pos.get("entry_time"),
-                exit_reason   = "closed_externally",
-                setup_score   = pos.get("setup_score"),
-                signals       = {
-                    "direction":   pos.get("direction"),
-                    "option_type": pos.get("option_type"),
-                    "strike":      pos.get("strike"),
-                    "dte":         pos.get("dte"),
-                },
-                strategy      = "hft_intraday",
-            )
-        except Exception as e:
-            log.error("Failed to journal stale HFT position %s: %s", sym, e)
-        _remove_position(sym)
 
-    return len(stale)
+def _contract_label(pos: dict) -> str:
+    opt = (pos.get("option_type", "") or "?")[0].upper()
+    return f"${float(pos.get('strike', 0) or 0):.0f}{opt}"
 
 
 # ─── Option Selection (0–1 DTE) ────────────────────────────────────────────────
@@ -220,6 +252,12 @@ def select_intraday_option(
 
     direction: "bullish" → call, "bearish" → put.
     Returns best contract dict with _mid_price injected, or None.
+
+    Liquidity gate: the cost of crossing the spread (buy at the ask, value at
+    the bid) must fit inside half the stop. The old gate allowed spreads up to
+    30% of the MIDPOINT against a nominal 20% stop: buying at 1.15 and marking
+    at 0.85 is already −26% before any price move, so the stop was effectively
+    triggered at entry.
     """
     exps = get_options_expirations(ticker)
     if not exps:
@@ -253,6 +291,7 @@ def select_intraday_option(
     # Prefer nearest DTE
     valid_exps.sort(key=lambda x: x[0])
     option_type = "call" if direction == "bullish" else "put"
+    max_cost = STOP_LOSS_PCT * sle.MAX_SPREAD_SHARE_OF_STOP
 
     for dte, exp in valid_exps:
         chain = get_options_chain(ticker, exp)
@@ -283,7 +322,7 @@ def select_intraday_option(
         for contract in legs[:5]:
             bid = float(contract.get("bid", 0))
             ask = float(contract.get("ask", 0))
-            if _spread_pct(bid, ask) > 0.30:  # Allow up to 30% spread for 0-DTE
+            if sle.entry_spread_cost_frac(bid, ask) > max_cost:
                 continue
             mid = round((bid + ask) / 2, 2)
             contract["_mid_price"]   = mid
@@ -292,7 +331,8 @@ def select_intraday_option(
             contract["_option_type"] = option_type
             return contract
 
-    log.warning("No qualifying %s contract for %s", option_type, ticker)
+    log.warning("No qualifying %s contract for %s (spread must be ≤ %.0f%% of the ask)",
+                option_type, ticker, max_cost * 100)
     return None
 
 
@@ -301,9 +341,12 @@ def select_intraday_option(
 def monitor_hft_positions():
     """
     Check each tracked HFT position against exit rules:
-    - Take profit  (+TAKE_PROFIT_PCT, currently +100% — let convex winners run)
-    - Stop loss    (-STOP_LOSS_PCT,   currently  -20% — cut losers fast)
-    - Time stop    (held > MAX_HOLD_MINUTES, currently 60m)
+    - Sticky exit (a close already decided keeps going until flat)
+    - Time stop    (held > MAX_HOLD_MINUTES, currently 60m) — checked FIRST,
+                   needs no quote
+    - Take profit  (+TAKE_PROFIT_PCT) / stop loss (-STOP_LOSS_PCT) measured on
+                   the BID — the price the position can actually be sold at —
+                   not the midpoint
     """
     positions = _load_positions()
     if not positions:
@@ -312,56 +355,56 @@ def monitor_hft_positions():
     now = now_est()    # tz-aware so it subtracts cleanly from tz-aware entry_time
     to_close = []
     to_scale = []      # (pos, qty) partial scale-outs
-    peaks_dirty = False
+    dirty = False
 
     for pos in positions:
         option_symbol = pos["option_symbol"]
-        entry_price   = pos["entry_price"]
-        # parse_isodt tolerates legacy naive entry_time records too.
-        entry_time    = parse_isodt(pos["entry_time"])
-        quantity      = pos["quantity"]
+        if pos.get("pending_exit"):
+            to_close.append((pos, pos["pending_exit"]))
+            continue
 
-        # Time stop
-        hold_minutes = (now - entry_time).total_seconds() / 60
+        # Time stop — no quote needed. A missing entry_time is treated as
+        # already expired (a position we can't age must not be held open-ended).
+        try:
+            hold_minutes = (now - parse_isodt(pos["entry_time"])).total_seconds() / 60
+        except Exception:
+            hold_minutes = float("inf")
         if hold_minutes >= MAX_HOLD_MINUTES:
             log.info("Time stop hit for %s (%.0fm held)", option_symbol, hold_minutes)
             to_close.append((pos, "time_stop"))
             continue
 
-        # Get current price from chain (use chain lookup)
         # In MOCK_MODE we can't get live price — skip P&L check
         if MOCK_MODE:
             continue
 
-        # Pull current mid from the chain
+        entry_price = float(pos.get("entry_price") or 0)
         underlying = pos.get("underlying", "")
         expiration = pos.get("expiration", "")
-        if not underlying or not expiration:
+        if not underlying or not expiration or entry_price <= 0:
             continue
 
         chain = get_options_chain(underlying, expiration)
         current_contract = next(
             (c for c in chain if c.get("symbol") == option_symbol), None
         )
-        if not current_contract:
+        pct_change = sle.liquidation_pnl_frac(current_contract, entry_price)
+        if pct_change is None:
+            log.warning("%s has no bid — stop can't be evaluated; time stop / flatten still apply",
+                        option_symbol)
             continue
-
         bid = float(current_contract.get("bid", 0) or 0)
         ask = float(current_contract.get("ask", 0) or 0)
-        if bid <= 0:
-            continue
-        current_mid = (bid + ask) / 2
-
-        pct_change = (current_mid - entry_price) / entry_price
+        pos["last_mark"] = round((bid + ask) / 2, 4) if ask > 0 else bid
+        dirty = True
 
         # Trailing stop + scale-out, layered on top of the fixed TP/SL.
         peak = exit_manager.update_peak(pos, pct_change)
-        peaks_dirty = True
 
         scale_qty = exit_manager.scale_out_quantity(pos, pct_change, exit_manager.HFT_EXIT)
         if scale_qty > 0:
             log.info("Scale-out %s | +%.0f%% — banking %d of %d contracts",
-                     option_symbol, pct_change * 100, scale_qty, quantity)
+                     option_symbol, pct_change * 100, scale_qty, pos["quantity"])
             to_scale.append((pos, scale_qty))
             continue
 
@@ -372,17 +415,17 @@ def monitor_hft_positions():
             continue
 
         if pct_change >= TAKE_PROFIT_PCT:
-            log.info("TP hit %s | Entry $%.2f -> Now $%.2f (+%.1f%%)",
-                     option_symbol, entry_price, current_mid, pct_change * 100)
+            log.info("TP hit %s | Entry $%.2f -> Bid $%.2f (+%.1f%%)",
+                     option_symbol, entry_price, bid, pct_change * 100)
             to_close.append((pos, "take_profit"))
 
         elif pct_change <= -STOP_LOSS_PCT:
-            log.info("SL hit %s | Entry $%.2f -> Now $%.2f (%.1f%%)",
-                     option_symbol, entry_price, current_mid, pct_change * 100)
+            log.info("SL hit %s | Entry $%.2f -> Bid $%.2f (%.1f%%)",
+                     option_symbol, entry_price, bid, pct_change * 100)
             to_close.append((pos, "stop_loss"))
 
-    # Persist the updated high-water marks before any close reloads the book.
-    if peaks_dirty:
+    # Persist marks / high-water marks before any close reloads the book.
+    if dirty:
         _save_positions(positions)
 
     for pos, qty in to_scale:
@@ -393,128 +436,66 @@ def monitor_hft_positions():
 
 def _close_position(pos: dict, reason: str, close_qty: int | None = None):
     """Sell-to-close a tracked HFT position — fully, or just `close_qty` contracts
-    for a partial scale-out (the remainder stays open as a house-money runner)."""
-    option_symbol = pos["option_symbol"]
-    underlying    = pos.get("underlying", pos["option_symbol"])
-    entry_price   = pos.get("entry_price", 0)
-    quantity      = pos["quantity"]
-    qty_to_close  = quantity if close_qty is None else max(1, min(int(close_qty), quantity))
-    partial       = qty_to_close < quantity
-
-    log.info("Closing %s x%d%s — reason: %s", option_symbol, qty_to_close,
-             " (scale-out)" if partial else "", reason)
-
-    fill = place_and_confirm(
-        symbol=underlying,
-        option_symbol=option_symbol,
-        side="sell_to_close",
-        quantity=qty_to_close,
-        order_type="market",
-        strategy="hft_intraday",
-        fallback_price=entry_price,
-        timeout=20.0,
+    for a partial scale-out. Confirmed against the broker; see single_leg_exec."""
+    log.info("Closing %s%s — reason: %s", pos["option_symbol"],
+             f" x{close_qty} (scale-out)" if close_qty else "", reason)
+    outcome = sle.close_position(
+        HFT_STATE_FILE, pos, reason, "hft_intraday", close_qty=close_qty,
+        place_fn=place_and_confirm, positions_fn=get_open_positions,
+        orders_fn=get_open_orders, mock=MOCK_MODE, timeout=20.0, log=log,
     )
-
-    if fill.ok and fill.filled_qty > 0:
-        closed_qty = int(fill.filled_qty)
-        remaining  = quantity - closed_qty
-        if remaining > 0:
-            # Partial scale-out — keep the runner, mark it so we only scale once.
-            _update_position(option_symbol, quantity=remaining, scaled_out=True)
-        else:
-            _remove_position(option_symbol)
-        exit_price = float(fill.avg_fill_price) if fill.avg_fill_price > 0 else entry_price
-        pnl_pct    = ((exit_price - entry_price) / entry_price * 100) if entry_price > 0 else 0
-        pnl_dollar = round((exit_price - entry_price) * closed_qty * 100, 2)
-        log.info("Closed %s x%d | Reason: %s | P&L: %+.1f%% ($%+.2f)%s",
-                 option_symbol, closed_qty, reason, pnl_pct, pnl_dollar,
-                 f" | {remaining} left running" if remaining > 0 else "")
+    if outcome.status in ("deferred", "waiting", "failed"):
+        log.error("Close of %s not completed (%s: %s) — exit stays pending, retrying",
+                  pos["option_symbol"], outcome.status, outcome.reason)
+    pnl = sle.journal_outcome(pos, outcome, reason, "hft_intraday", signals=_signals(pos),
+                              contract_label=_contract_label(pos), log=log)
+    if outcome.filled_qty:
         log_trade({
-            "strategy":      "hft_intraday",
-            "ticker":        underlying,
-            "approved":      True,
-            "action":        "sell_to_close",
-            "option_symbol": option_symbol,
-            "exit_reason":   reason,
-            "entry_price":   entry_price,
-            "exit_price":    exit_price,
-            "quantity":      closed_qty,
-            "pnl_pct":       round(pnl_pct, 2),
-            "pnl_dollar":    pnl_dollar,
+            "strategy": "hft_intraday", "ticker": pos.get("underlying"), "approved": True,
+            "action": "sell_to_close", "option_symbol": pos["option_symbol"],
+            "exit_reason": reason, "entry_price": pos.get("entry_price"),
+            "exit_price": outcome.exit_price, "quantity": outcome.filled_qty,
+            "pnl_dollar": pnl, "remaining": outcome.remaining,
         })
-        # Journal to closed_trades.json so the dashboard's Trade History /
-        # Analytics tabs can see HFT trades. Previously these only landed
-        # in the file log and never reached the journal.
-        try:
-            record_closed_trade(
-                option_symbol = option_symbol,
-                underlying    = underlying,
-                entry_price   = entry_price,
-                exit_price    = exit_price,
-                quantity      = closed_qty,
-                expiration    = pos.get("expiration", ""),
-                entry_time    = pos.get("entry_time"),
-                exit_reason   = reason,
-                setup_score   = pos.get("setup_score"),
-                signals       = {
-                    "direction":   pos.get("direction"),
-                    "option_type": pos.get("option_type"),
-                    "strike":      pos.get("strike"),
-                    "dte":         pos.get("dte"),
-                },
-                strategy      = "hft_intraday",
-            )
-        except Exception as e:
-            log.error("Failed to journal HFT close for %s: %s", option_symbol, e)
-
-        # Audit-log the exit (what fired and the outcome).
-        log_decision(
-            ticker=underlying, action=ACTION_EXITED, strategy="hft_intraday",
-            reason=reason,
-            extras={"option_symbol": option_symbol,
-                    "entry_price": entry_price, "exit_price": round(exit_price, 4),
-                    "pnl_pct": round(pnl_pct, 2), "pnl_dollar": pnl_dollar},
-            force=True,   # exits always stay in the audit log
-        )
-
-        # Push close notification.
-        try:
-            from event_notifier import notify_position_closed
-            strike   = pos.get("strike", 0)
-            opt_type = (pos.get("option_type", "") or "?")[0].upper()
-            contract = f"${strike:.0f}{opt_type}"
-            notify_position_closed(
-                ticker     = underlying,
-                contract   = contract,
-                pnl_dollar = pnl_dollar,
-                pnl_pct    = pnl_pct,
-                reason     = reason,
-                strategy   = "hft_intraday",
-                entry_time = pos.get("entry_time"),
-            )
-        except Exception as e:
-            log.warning("notify_position_closed failed: %s", e)
-    else:
-        log.error("Close did NOT fill for %s: %s — position left open, will retry next cycle",
-                  option_symbol, fill.reason)
+    return outcome
 
 
 def flatten_all_positions():
-    """Force-close all HFT positions (called at EOD)."""
+    """
+    Force-close all HFT positions. Every position is marked with a sticky
+    `eod_flatten` exit first, so a close that doesn't complete this pass is
+    retried on every following pass until the broker shows it flat.
+    """
     positions = _load_positions()
     if not positions:
         return
     log.info("EOD flatten — closing %d position(s)", len(positions))
     for pos in positions:
-        _close_position(pos, "eod_flatten")
+        if not pos.get("pending_exit"):
+            _update_position(pos["option_symbol"], pending_exit="eod_flatten")
+            pos["pending_exit"] = "eod_flatten"
+        _close_position(pos, pos["pending_exit"])
 
 
 # ─── Trade Entry ───────────────────────────────────────────────────────────────
 
+def _signal_epoch(setup: dict) -> float | None:
+    """Epoch seconds at which the setup's bar CLOSED (bar start + interval)."""
+    ts = setup.get("timestamp")
+    if not ts:
+        return None
+    try:
+        start = parse_isodt(str(ts))
+    except Exception:
+        return None
+    minutes = {"1m": 1, "2m": 2, "5m": 5, "15m": 15}.get(str(setup.get("interval", SCAN_INTERVAL)), 5)
+    return (start + datetime.timedelta(minutes=minutes)).timestamp()
+
+
 def execute_hft_trade(setup: dict) -> bool:
     """
     Open one intraday options position for a qualifying HFT setup.
-    Returns True if the order was placed.
+    Returns True if a position was opened.
     """
     ticker    = setup["ticker"]
     direction = setup.get("direction", "bullish")
@@ -522,6 +503,12 @@ def execute_hft_trade(setup: dict) -> bool:
 
     if direction not in ("bullish", "bearish"):
         log.warning("%s — ambiguous direction '%s', skipping", ticker, direction)
+        return False
+
+    ok, why = data_quality.signal_age_ok(_signal_epoch(setup), SIGNAL_MAX_EXTRA_AGE_SEC)
+    if not ok:
+        log_decision(ticker=ticker, action=ACTION_REJECTED, strategy="hft_intraday",
+                     reason=f"stale signal: {why}", score=score)
         return False
 
     log.info("Processing %s | %s | Score: %d", ticker, direction.upper(), score)
@@ -542,13 +529,14 @@ def execute_hft_trade(setup: dict) -> bool:
         )
         return False
 
-    # Size by conviction: the proven VWAP+ORB+spike trio ("high") gets the full
-    # intraday allocation; looser "relaxed" setups are sized down because their
-    # edge hasn't been backtest-validated.
+    # Size by conviction. The account-level risk budget from pre_trade_check
+    # (drawdown / bear / red-day multipliers, allocation) is a CEILING: the
+    # conviction fraction never sizes above it.
     conviction = setup.get("conviction", "relaxed")
     size_pct = HFT_SIZE_PCT_HIGH if conviction == "high" else HFT_SIZE_PCT_RELAXED
-    budget = risk["equity"] * size_pct
-    log.info("Sizing %s at %.1f%% (%s conviction)", ticker, size_pct * 100, conviction)
+    budget = min(risk["equity"] * size_pct, risk["budget"])
+    log.info("Sizing %s at %.1f%% (%s conviction), capped by risk budget -> $%.0f",
+             ticker, size_pct * 100, conviction, budget)
 
     contract = select_intraday_option(ticker, direction, budget)
     if not contract:
@@ -568,26 +556,25 @@ def execute_hft_trade(setup: dict) -> bool:
     strike        = float(contract.get("strike", 0))
     opt_type      = contract["_option_type"]
 
-    quantity = size_contracts(budget, mid_price, risk["equity"], strategy="hft_intraday", contract=contract)
+    ask_price   = float(contract.get("ask", 0) or 0)
+    limit_price = _marketable_limit(ask_price, mid_price) if USE_LIMIT else None
+    order_type  = "limit" if USE_LIMIT else "market"
+    # Size on what the order can actually cost (the limit), not the midpoint.
+    quantity = size_contracts(budget, limit_price or ask_price or mid_price, risk["equity"],
+                              strategy="hft_intraday", contract=contract)
     if quantity <= 0:
-        log.warning("Budget $%.0f < cost of 1 contract ($%.0f)", budget, mid_price * 100)
+        log.warning("Budget $%.0f < cost of 1 contract ($%.0f)", budget, (limit_price or mid_price) * 100)
         log_trade({"strategy": "hft", "ticker": ticker, "approved": False,
                    "reason": "budget_too_small", "setup_score": score,
                    "budget": budget, "entry_price": mid_price})
         log_decision(
             ticker=ticker, action=ACTION_REJECTED, strategy="hft_intraday",
             reason=f"budget ${budget:.0f} ({conviction} sizing) < cost "
-                   f"${mid_price * 100:.0f} per contract", score=score,
+                   f"${(limit_price or mid_price) * 100:.0f} per contract", score=score,
             extras={"direction": direction, "conviction": conviction,
                     "option_symbol": option_symbol, "mid_price": mid_price},
         )
         return False
-
-    # Marketable limit off the ASK (not mid) so fast/wide-spread 0-DTE orders
-    # actually fill instead of resting below the ask and getting canceled.
-    ask_price   = float(contract.get("ask", 0) or 0)
-    limit_price = _marketable_limit(ask_price, mid_price) if USE_LIMIT else None
-    order_type  = "limit" if USE_LIMIT else "market"
 
     log.info(
         "Placing %s | %s $%.0f%s %s (%dDTE) | x%d @ $%s",
@@ -595,53 +582,52 @@ def execute_hft_trade(setup: dict) -> bool:
         quantity, limit_price if limit_price else "mkt"
     )
 
-    # Place AND confirm the fill — record the real fill price/qty, not the mid.
-    fill = place_and_confirm(
-        symbol=ticker,
-        option_symbol=option_symbol,
-        side="buy_to_open",
-        quantity=quantity,
-        order_type=order_type,
-        price=limit_price,
-        strategy="hft_intraday",
-        fallback_price=mid_price,
-        timeout=20.0,   # intraday — don't wait long on an unfilled limit
+    def _book(fill, fresh):
+        _add_position({
+            "option_symbol": option_symbol,
+            "underlying":    ticker,
+            "expiration":    expiration,
+            "strike":        strike,
+            "option_type":   opt_type,
+            "direction":     direction,
+            "entry_price":   (float(fill.avg_fill_price)
+                              if fill.price_source == "broker" and fill.avg_fill_price > 0 else None),
+            "entry_price_source": fill.price_source,
+            "quantity":      int(fill.filled_qty),
+            # ET-anchored, tz-aware so monitor_hft_positions can subtract directly.
+            "entry_time":    now_est().isoformat(),
+            "setup_score":   score,
+            "dte":           dte,
+            "order_id":      fill.order_id,
+            "provenance":    {**data_quality.label(),
+                              "entry_quote_age_sec": data_quality.quote_age_seconds(fresh)},
+        })
+
+    fill, why = sle.guarded_entry(
+        ticker=ticker, strategy="hft_intraday", contract=contract, quantity=quantity,
+        limit_price=limit_price, order_type=order_type, stop_loss_pct=STOP_LOSS_PCT,
+        place_fn=place_and_confirm, chain_fn=get_options_chain, book_fn=_book,
+        timeout=20.0, log=log,
     )
 
-    if not fill.ok or fill.filled_qty <= 0:
-        log.error("Order did NOT fill for %s: %s", ticker, fill.reason)
+    if fill is None or not fill.ok or fill.filled_qty <= 0:
+        status = fill.status if fill is not None else "not_submitted"
+        log.error("Order did NOT fill for %s: %s", ticker, why)
         log_trade({"strategy": "hft", "ticker": ticker, "approved": False,
-                   "reason": f"order_not_filled ({fill.status}): {fill.reason}",
+                   "reason": f"order_not_filled ({status}): {why}",
                    "option_symbol": option_symbol, "setup_score": score})
         log_decision(
             ticker=ticker, action=ACTION_REJECTED, strategy="hft_intraday",
-            reason=f"order not filled ({fill.status}): {fill.reason}", score=score,
+            reason=f"order not filled ({status}): {why}", score=score,
             extras={"direction": direction, "option_symbol": option_symbol,
                     "limit_price": limit_price},
         )
         return False
 
-    fill_price = float(fill.avg_fill_price) if fill.avg_fill_price > 0 else mid_price
+    fill_price = float(fill.avg_fill_price or 0)
     filled_qty = int(fill.filled_qty)
     if fill.partially_filled:
         log.warning("Partial fill on %s: %d/%d contracts", ticker, filled_qty, quantity)
-
-    # Track the position at the actual fill
-    _add_position({
-        "option_symbol": option_symbol,
-        "underlying":    ticker,
-        "expiration":    expiration,
-        "strike":        strike,
-        "option_type":   opt_type,
-        "direction":     direction,
-        "entry_price":   fill_price,
-        "quantity":      filled_qty,
-        # ET-anchored, tz-aware so monitor_hft_positions can subtract directly.
-        "entry_time":    now_est().isoformat(),
-        "setup_score":   score,
-        "dte":           dte,
-        "order_id":      fill.order_id,
-    })
 
     record_trade(ticker)
     log.info(
@@ -666,9 +652,11 @@ def execute_hft_trade(setup: dict) -> bool:
             "dte":           dte,
             "quantity":      filled_qty,
             "entry_price":   round(fill_price, 4),
+            "entry_price_source": fill.price_source,
             "cost":          round(filled_qty * fill_price * 100, 2),
             "size_pct":      size_pct,
             "order_id":      fill.order_id,
+            **data_quality.label(),
         },
         force=True,   # never collapse a real fill out of the audit log
     )
@@ -713,45 +701,168 @@ def execute_hft_trade(setup: dict) -> bool:
 
 # ─── Market Hours Helpers ──────────────────────────────────────────────────────
 
-def _is_market_open() -> bool:
-    # HFT's tradeable window ends at the EOD-flatten time, not the 15:55 close.
-    # Weekday+window AND the broker clock (holidays / half-days). Fails open.
-    return is_market_session_open(MARKET_OPEN_H, MARKET_OPEN_M, EOD_FLATTEN_H, EOD_FLATTEN_M)
-
-
-def _is_new_trade_allowed() -> bool:
-    """No new entries in the last 30 minutes of the session."""
-    now = now_est()
-    if now.weekday() >= 5:
+def _is_market_open(now=None) -> bool:
+    """Is today's regular session open right now (calendar + broker clock)?"""
+    now = now or now_est()
+    w = session_windows(now)
+    if w is None or not (w["open"] <= now <= w["close"]):
         return False
-    open_t   = now.replace(hour=MARKET_OPEN_H, minute=MARKET_OPEN_M, second=0, microsecond=0)
-    cutoff_t = now.replace(hour=CLOSE_SCAN_H,  minute=CLOSE_SCAN_M,  second=0, microsecond=0)
-    return open_t <= now <= cutoff_t
+    try:
+        from tradier_client import market_open_now
+        return market_open_now() is not False
+    except Exception:
+        return True
 
 
-def _is_eod_flatten_time() -> bool:
-    now = now_est()
-    flatten_t = now.replace(hour=EOD_FLATTEN_H, minute=EOD_FLATTEN_M, second=0, microsecond=0)
-    close_t   = now.replace(hour=15,            minute=45,             second=0, microsecond=0)
-    return flatten_t <= now <= close_t
+def _is_new_trade_allowed(now=None) -> bool:
+    now = now or now_est()
+    w = session_windows(now)
+    return bool(w) and w["entry_start"] <= now <= w["entry_cutoff"]
+
+
+def _is_eod_flatten_time(now=None) -> bool:
+    """From the flatten time until the close (inclusive)."""
+    now = now or now_est()
+    w = session_windows(now)
+    return bool(w) and w["flatten_at"] <= now <= w["close"]
 
 
 # ─── Main Loop ─────────────────────────────────────────────────────────────────
+
+_overnight_alerted: set = set()
+
+
+def _alert_carried_positions(now) -> None:
+    """Positions still open outside the session can't be traded until the next
+    open. Mark them for an immediate sticky exit and alert once per day."""
+    positions = _load_positions()
+    if not positions:
+        return
+    for p in positions:
+        if not p.get("pending_exit"):
+            _update_position(p["option_symbol"], pending_exit="overnight_carry")
+    key = now.date().isoformat()
+    if key in _overnight_alerted:
+        return
+    _overnight_alerted.add(key)
+    log.error("%d HFT position(s) are open outside the session — they will be closed at "
+              "the next open: %s", len(positions), [p["option_symbol"] for p in positions])
+    try:
+        from event_notifier import _dispatch
+        _dispatch(subject="Intraday positions held outside the session",
+                  lines=[f"{p['option_symbol']} x{p.get('quantity')}" for p in positions],
+                  severity="warning")
+    except Exception:
+        pass
+
+
+def _monitor_if_open():
+    try:
+        orphan_reconciler.maybe_reconcile()
+    except Exception as e:
+        log.warning("orphan reconcile failed (non-fatal): %s", e)
+    now = now_est()
+    w = session_windows(now)
+    if w is None or not (w["open"] <= now <= w["close"]) or _broker_says_closed():
+        return
+    if now >= w["flatten_at"]:
+        flatten_all_positions()
+    else:
+        monitor_hft_positions()
+
+
+def run_cycle(now=None, scheduler: MonitorScheduler | None = None) -> str:
+    """
+    One pass of the HFT loop. Returns what it did:
+      "closed"       — exchange closed today, or outside today's session
+      "flatten"      — inside the flatten window: close everything (sticky)
+      "monitor_only" — session open but outside the entry window
+      "scanned"      — monitored, then scanned and (maybe) entered
+
+    Exit management never depends on the entry window or on scan duration:
+    the flatten branch is checked before anything else, and the monitor
+    scheduler ticks between tickers while scanning.
+    """
+    now = now or now_est()
+    w = session_windows(now)
+    if w is None or not (w["open"] <= now <= w["close"]) or _broker_says_closed():
+        _alert_carried_positions(now)
+        return "closed"
+
+    if now >= w["flatten_at"]:
+        beat("hft_executor", status="eod_flatten")
+        flatten_all_positions()
+        return "flatten"
+
+    if scheduler is not None:
+        scheduler.run_now()
+    else:
+        monitor_hft_positions()
+
+    if not (w["entry_start"] <= now <= w["entry_cutoff"]):
+        return "monitor_only"
+
+    beat("hft_executor", status="scanning")
+    setups = run_hft_scan(
+        csv_path=scan_csv(),
+        interval=SCAN_INTERVAL,
+        min_score=MIN_SETUP_SCORE,
+        universe_limit=SCAN_UNIVERSE_LIMIT,
+        rotation_key="hft",
+        progress_cb=scheduler.tick if scheduler is not None else None,
+    )
+
+    # Surface day-trade candidates beyond this process: merge them into the
+    # shared scanner-setups list (dashboard Overview card, tagged
+    # trade_style="day") and alert subscribers (deduped per ticker per day).
+    # Neither may ever block trading.
+    if setups:
+        try:
+            from dashboard_state import _persist_or_restore_setups
+            _persist_or_restore_setups(setups)
+        except Exception as e:
+            log.warning("could not persist day setups for dashboard: %s", e)
+        try:
+            from event_notifier import notify_trade_setups
+            notify_trade_setups(setups, style="day", strategy="hft_intraday")
+        except Exception as e:
+            log.warning("setup alert failed (non-fatal): %s", e)
+
+    trades_placed = 0
+    for setup in setups:
+        if trades_placed >= MAX_TRADES_PER_SCAN:
+            break
+        # The scan may have taken minutes: re-check the window per entry.
+        if not _is_new_trade_allowed():
+            log.info("Entry window closed during the scan — remaining setups skipped")
+            break
+        if execute_hft_trade(setup):
+            trades_placed += 1
+        if scheduler is not None:
+            scheduler.tick()
+
+    log.info("Cycle done | New trades: %d | Open positions: %d",
+             trades_placed, len(_load_positions()))
+    return "scanned"
+
 
 def run():
     log.info("=" * 50)
     log.info("HFT INTRADAY BOT — Strategy 3 — STARTING")
     if MOCK_MODE:
         log.warning("MOCK_MODE — no real orders will be placed")
-    log.info("TP: +%.0f%%  SL: -%.0f%%  Time stop: %dm",
-             TAKE_PROFIT_PCT * 100, STOP_LOSS_PCT * 100, MAX_HOLD_MINUTES)
+    log.info("TP: +%.0f%%  SL: -%.0f%%  Time stop: %dm | data: %s",
+             TAKE_PROFIT_PCT * 100, STOP_LOSS_PCT * 100, MAX_HOLD_MINUTES,
+             data_quality.DATA_PROVENANCE)
     log.info("=" * 50)
 
-    # Resolve any in-flight orders from a prior crash before reconciling state.
+    # Resolve any in-flight orders from a prior crash before reconciling state,
+    # and book entry fills that completed while this process was down.
     try:
-        for r in recover_pending_orders():
-            if r.ok and r.filled_qty > 0:
-                log.info("Recovered fill from prior session: %s — %s", r.tag, r.reason)
+        recovered = recover_pending_orders()
+        n = sle.book_recovered_fills(recovered, "hft_intraday", HFT_STATE_FILE, log=log)
+        if n:
+            log.warning("Booked %d HFT fill(s) recovered from the previous session", n)
     except StateCorruption as e:
         # Must precede the catch-all: an unreadable pending ledger means we
         # cannot know what is in flight at the broker.
@@ -768,85 +879,28 @@ def run():
     except Exception as e:
         log.warning("HFT position reconciliation failed (non-fatal): %s", e)
 
+    try:
+        log.info("Orphan reconciliation: %s", orphan_reconciler.reconcile_cycle())
+    except Exception as e:
+        log.warning("Orphan reconciliation failed (non-fatal): %s", e)
+
     # Reconcile P&L and halt flag from broker in case of a prior crash today.
     reconcile_from_broker()
 
+    scheduler = MonitorScheduler(_monitor_if_open, MONITOR_INTERVAL_SEC,
+                                 name="hft_monitor", logger=log)
     while True:
         try:
-            now_str = now_est().strftime("%H:%M:%S")
-
-            # HFT is intrinsically an INTRADAY strategy (5-minute bars + the
-            # prime-session gate), so there are no day-trade setups when the
-            # market is closed — unlike the swing scanners (catalyst/PEAD/bounce)
-            # which run on daily data and scan around the clock. So this loop
-            # stays idle after hours rather than burning API calls on stale bars.
-            if not _is_market_open():
-                log.debug("[%s] Market closed — sleeping 60s", now_str)
-                beat("hft_executor", status="idle")
-                time.sleep(60)
-                continue
-
-            # EOD: force flatten then sleep until next session
-            if _is_eod_flatten_time():
-                beat("hft_executor", status="eod_flatten")
-                flatten_all_positions()
-                log.info("[%s] EOD flatten done — sleeping 30m", now_str)
-                time.sleep(1800)
-                continue
-
-            log.info("[%s] ── cycle start ──", now_str)
-            beat("hft_executor", status="scanning")
-
-            # Step 1: monitor and exit open positions
-            monitor_hft_positions()
-
-            # Step 2: open new trades only if time allows
-            if _is_new_trade_allowed():
-                setups = run_hft_scan(
-                    csv_path=scan_csv(),
-                    interval=SCAN_INTERVAL,
-                    min_score=MIN_SETUP_SCORE,
-                    universe_limit=SCAN_UNIVERSE_LIMIT,
-                    rotation_key="hft",
-                )
-
-                # Surface day-trade candidates beyond this process: merge them
-                # into the shared scanner-setups list (dashboard Overview card,
-                # tagged trade_style="day") and alert subscribers (deduped per
-                # ticker per day). Neither may ever block trading.
-                if setups:
-                    try:
-                        from dashboard_state import _persist_or_restore_setups
-                        _persist_or_restore_setups(setups)
-                    except Exception as e:
-                        log.warning("could not persist day setups for dashboard: %s", e)
-                    try:
-                        from event_notifier import notify_trade_setups
-                        notify_trade_setups(setups, style="day", strategy="hft_intraday")
-                    except Exception as e:
-                        log.warning("setup alert failed (non-fatal): %s", e)
-
-                trades_placed = 0
-                for setup in setups:
-                    if trades_placed >= MAX_TRADES_PER_SCAN:
-                        break
-                    if execute_hft_trade(setup):
-                        trades_placed += 1
-
-                log.info("[%s] Cycle done | New trades: %d | Open positions: %d",
-                         now_str, trades_placed, len(_load_positions()))
-            else:
-                log.debug("[%s] Past new-trade cutoff — monitoring only", now_str)
-
+            result = run_cycle(scheduler=scheduler)
+            beat("hft_executor", status="idle" if result == "closed" else result)
+            # Between cycles the scheduler keeps managing positions.
+            scheduler.sleep(60 if result == "closed" else SCAN_INTERVAL_SEC)
         except KeyboardInterrupt:
             log.info("Stopped by user.")
             break
         except Exception as e:
             log.exception("Error in main loop: %s — retrying in 30s", e)
             time.sleep(30)
-            continue
-
-        time.sleep(SCAN_INTERVAL_SEC)
 
 
 if __name__ == "__main__":

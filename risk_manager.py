@@ -80,9 +80,10 @@ BEAR_PAUSE_LONGS     = False    # if True, refuse NEW long-directional entries o
 # BEAR_PAUSE_LONGS is on). Premium-selling (iv_rank) and intraday (hft) are only
 # de-risked, never hard-paused — they can still work in a downtrend.
 LONG_DIRECTIONAL_STRATEGIES = {"catalyst_long_call", "pead"}
-# Strategies whose edge IMPROVES in a bear market — fully EXEMPT from the throttle
-# so they trade at validated (full) size exactly when it matters. The capitulation
-# bounce is the bot's bear-market offense; throttling it would defeat the purpose.
+# Strategies exempt from the bear-regime SIZE throttle (a market-regime sizing
+# rule, not an account halt). The capitulation bounce is designed for bear tape.
+# NOTE: this exemption does NOT extend to account-level halts — the daily-loss
+# halt, the drawdown governor and the operator halt apply to every strategy.
 BEAR_THROTTLE_EXEMPT = {"bounce"}
 
 # ── Intraday red-day gate ───────────────────────────────────────────────────────
@@ -512,15 +513,26 @@ def size_contracts(budget: float, mid_price: float, equity: float,
     return qty
 
 
-def is_already_in_position(ticker: str) -> bool:
-    """Check if we already hold a call on this ticker."""
-    positions = get_open_positions()
-    for pos in positions:
-        symbol = pos.get("symbol", "")
-        # Option symbols start with the underlying ticker
-        if symbol.upper().startswith(ticker.upper()):
-            return True
-    return False
+def _underlying_of(symbol: str) -> str:
+    """Underlying of an OCC option symbol, or the symbol itself for equities."""
+    from orphan_reconciler import parse_occ
+    parsed = parse_occ(symbol or "")
+    return parsed["underlying"] if parsed else str(symbol or "").upper()
+
+
+def is_already_in_position(ticker: str, positions: list[dict] | None = None) -> bool:
+    """
+    Does the broker hold anything on this underlying?
+
+    Matches the PARSED underlying exactly ("BLD" no longer matches a "BLDR"
+    option). Reads the broker strictly when `positions` isn't supplied, so a
+    failed read raises instead of reporting "not in position" (fail closed).
+    """
+    if positions is None:
+        positions = get_open_positions(strict=True)
+    t = (ticker or "").upper()
+    return any(_underlying_of(p.get("symbol", "")) == t
+               for p in positions if float(p.get("quantity", 0) or 0) != 0)
 
 
 def count_open_option_positions() -> int:
@@ -544,17 +556,16 @@ def trade_type_for(strategy: str | None) -> str:
 
 
 def _count_book(path: str, is_list: bool) -> int:
-    """Count entries in a local position book (a multi-leg position = 1)."""
-    try:
-        if not os.path.exists(path):
-            return 0
-        with open(path, "r") as f:
-            data = json.load(f)
-        if is_list:
-            return len(data) if isinstance(data, list) else 0
-        return len(data) if isinstance(data, dict) else 0
-    except Exception:
-        return 0
+    """
+    Count entries in a local position book (a multi-leg position = 1).
+
+    Missing book → 0. An UNREADABLE book raises StateCorruption: counting it
+    as zero would loosen the position cap exactly when state is damaged.
+    """
+    data = read_json(path, [] if is_list else {}, strict=True)
+    if is_list:
+        return len(data) if isinstance(data, list) else 0
+    return len(data) if isinstance(data, dict) else 0
 
 
 def correlation_group(ticker: str | None) -> str | None:
@@ -605,13 +616,19 @@ def _open_underlyings() -> list[str]:
             + _book_underlyings("bounce_positions.json"))
 
 
-def concentration_reject(ticker: str) -> str | None:
+def concentration_reject(ticker: str, extra_underlyings: list[str] | None = None) -> str | None:
     """Reject reason if opening `ticker` would exceed MAX_POSITIONS_PER_GROUP in
-    its correlation cluster, else None. Tickers in no cluster are never capped."""
+    its correlation cluster, else None. Tickers in no cluster are never capped.
+
+    `extra_underlyings` (from the exposure snapshot) adds adopted, in-flight
+    and broker-only positions; each underlying is counted once."""
     group = correlation_group(ticker)
     if not group:
         return None
-    count = sum(1 for u in _open_underlyings() if correlation_group(u) == group)
+    unds = list(_open_underlyings())
+    if extra_underlyings:
+        unds = list(set(unds) | {u.upper() for u in extra_underlyings if u})
+    count = sum(1 for u in unds if correlation_group(u) == group)
     if count >= MAX_POSITIONS_PER_GROUP:
         return (f"Correlation cap for '{group}' "
                 f"({count}/{MAX_POSITIONS_PER_GROUP} correlated positions already open)")
@@ -686,7 +703,7 @@ def _previous_trading_day(day) -> "datetime.date":
     return prev
 
 
-def calculate_daily_pnl() -> float:
+def calculate_daily_pnl(equity: float | None = None) -> float:
     """
     True daily P&L = current mark-to-market equity − baseline equity for today.
 
@@ -734,7 +751,10 @@ def calculate_daily_pnl() -> float:
     except ValueError:
         return get_realized_pnl_today()   # unparseable date → don't trust the snapshot
 
-    return get_live_equity() - baseline
+    # Use the caller's strictly-read equity when given; get_live_equity falls
+    # back to the last snapshot on a failed read, which is stale by design.
+    current = float(equity) if equity and equity > 0 else get_live_equity()
+    return current - baseline
 
 
 def check_daily_loss_limit(equity: float) -> tuple[bool, float]:
@@ -750,7 +770,7 @@ def check_daily_loss_limit(equity: float) -> tuple[bool, float]:
     if state.get("halted"):
         return True, state.get("realized_pnl", 0.0)
 
-    pnl = calculate_daily_pnl()                       # network I/O — outside the lock
+    pnl = calculate_daily_pnl(equity)                 # network I/O — outside the lock
     cfg = active_config(equity)
     loss_pct = cfg["daily_loss_limit_pct"] if cfg else DAILY_LOSS_LIMIT_PCT
     limit = -abs(equity * loss_pct)
@@ -987,37 +1007,124 @@ def _red_day_throttle(strategy: str | None) -> tuple[float, str | None]:
 
 
 # ─── Drawdown governor ───────────────────────────────────────────────────────────
+#
+# HIGH-WATER MARK PROVENANCE
+# --------------------------
+# drawdown_state.json records where its HWM came from ("hwm_source") and any
+# external cash flows the operator has recorded ("cash_flows"). The rules:
+#
+#   * The file is read STRICTLY. A corrupt file used to read as {} — and the
+#     next write re-anchored the HWM at current equity, silently erasing the
+#     drawdown the governor exists to measure. Now it raises, and new entries
+#     are refused until an operator repairs it.
+#   * A MISSING file anchors at the highest equity already on record in
+#     equity_curve.json (source "equity_curve_max"), and only at current equity
+#     when there is no history at all (source "first_run_current_equity").
+#   * Deposits and withdrawals move equity without being performance. The
+#     broker's account-history endpoint is unavailable for sandbox accounts,
+#     so they can't be detected automatically: the operator records them with
+#     `python risk_manager.py record-cash-flow`. The effective HWM is the peak
+#     plus the net flows recorded after the peak date.
 
-def load_drawdown_state() -> dict:
-    if not os.path.exists(DRAWDOWN_STATE_FILE):
+def load_drawdown_state(strict: bool = True) -> dict:
+    """The persisted drawdown state. strict (default) raises StateCorruption
+    when the file exists but can't be parsed."""
+    d = read_json(DRAWDOWN_STATE_FILE, {}, strict=strict)
+    if not isinstance(d, dict):
+        if strict:
+            raise StateCorruption(f"{DRAWDOWN_STATE_FILE} is valid JSON but not an object")
         return {}
+    return d
+
+
+def _history_peak() -> tuple[float, str | None]:
+    """Highest recorded equity in equity_curve.json and its date (0, None if none)."""
     try:
-        with open(DRAWDOWN_STATE_FILE) as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
+        from equity_tracker import load_equity_curve
+        curve = load_equity_curve()
     except Exception:
-        return {}
+        return 0.0, None
+    best, best_date = 0.0, None
+    for r in curve or []:
+        try:
+            e = float(r.get("equity", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if e > best:
+            best, best_date = e, r.get("date")
+    return best, best_date
+
+
+def net_cash_flows_since(st: dict, since: str | None) -> float:
+    """Sum of recorded external cash flows dated after `since` (ISO date)."""
+    total = 0.0
+    for cf in st.get("cash_flows", []) or []:
+        try:
+            if since is None or str(cf.get("date", "")) > str(since):
+                total += float(cf.get("amount", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
+def effective_hwm(st: dict) -> float:
+    """Peak equity adjusted for deposits/withdrawals recorded after the peak."""
+    hwm = float(st.get("hwm", 0) or 0)
+    if hwm <= 0:
+        return 0.0
+    return hwm + net_cash_flows_since(st, st.get("hwm_date"))
 
 
 def update_high_water_mark(equity: float) -> float:
     """
-    Ratchet the persisted high-water mark up to `equity` and return the current
-    HWM. The first-ever call anchors the HWM at the current equity — so the
-    governor measures drawdown from NOW, not from any historical peak. Delete
-    drawdown_state.json to re-anchor.
+    Ratchet the persisted high-water mark and return the EFFECTIVE HWM (peak
+    plus recorded cash flows since the peak).
+
+    Raises StateCorruption if drawdown_state.json is unreadable — callers must
+    treat that as "drawdown unknown", never as "no drawdown".
     """
     if equity <= 0:
-        return float(load_drawdown_state().get("hwm", 0) or 0)
+        return effective_hwm(load_drawdown_state())
     with file_lock(DRAWDOWN_STATE_FILE):
-        st  = load_drawdown_state()
-        hwm = float(st.get("hwm", 0) or 0)
-        if equity > hwm:                       # new peak (also covers first run)
-            st["hwm"]      = round(equity, 2)
+        st = load_drawdown_state()
+        if not st:
+            peak, peak_date = _history_peak()
+            if peak > equity:
+                st = {"hwm": round(peak, 2), "hwm_date": peak_date or today_est().isoformat(),
+                      "anchored_at": today_est().isoformat(), "hwm_source": "equity_curve_max"}
+            else:
+                st = {"hwm": round(equity, 2), "hwm_date": today_est().isoformat(),
+                      "anchored_at": today_est().isoformat(),
+                      "hwm_source": "first_run_current_equity"}
+            atomic_write_json(DRAWDOWN_STATE_FILE, st)
+        # Compare against the flow-adjusted peak: a deposit must not register
+        # as a new performance high by itself.
+        if equity > effective_hwm(st):
+            flows = net_cash_flows_since(st, st.get("hwm_date"))
+            st["hwm"] = round(equity - flows, 2) if flows else round(equity, 2)
             st["hwm_date"] = today_est().isoformat()
             st.setdefault("anchored_at", today_est().isoformat())
+            st["hwm_source"] = st.get("hwm_source") or "ratchet"
             atomic_write_json(DRAWDOWN_STATE_FILE, st)
-            hwm = st["hwm"]
-    return hwm
+        return effective_hwm(st)
+
+
+def record_cash_flow(amount: float, date: str, note: str) -> dict:
+    """
+    Record an external deposit (+) or withdrawal (-) so the drawdown governor
+    does not mistake it for trading performance. Append-only; nothing is reset.
+    """
+    datetime.date.fromisoformat(date)          # validate
+    if not note or not str(note).strip():
+        raise ValueError("a note describing the cash flow is required")
+    with file_lock(DRAWDOWN_STATE_FILE):
+        st = load_drawdown_state()
+        st.setdefault("cash_flows", []).append({
+            "date": date, "amount": round(float(amount), 2), "note": str(note)[:200],
+            "recorded_at": now_est().isoformat(timespec="seconds"),
+        })
+        atomic_write_json(DRAWDOWN_STATE_FILE, st)
+    return st
 
 
 def _rolling_pnl_pct(days: int = WEEKLY_LOOKBACK_DAYS) -> float | None:
@@ -1025,6 +1132,7 @@ def _rolling_pnl_pct(days: int = WEEKLY_LOOKBACK_DAYS) -> float | None:
     Trailing P&L over the last `days` trading days as a fraction (e.g. -0.08),
     using each day's CLOSING equity (last snapshot of the day). None if there
     isn't enough history. Lazy import avoids an equity_tracker import cycle.
+    Recorded cash flows inside the window are removed from the change.
     """
     try:
         from equity_tracker import load_equity_curve
@@ -1037,13 +1145,18 @@ def _rolling_pnl_pct(days: int = WEEKLY_LOOKBACK_DAYS) -> float | None:
         e = float(r.get("equity", 0) or 0)
         if d and e > 0:
             closes[d] = e                      # last snapshot of each day wins
-    series = [closes[d] for d in sorted(closes)]
-    if len(series) < days + 1:
+    dates = sorted(closes)
+    if len(dates) < days + 1:
         return None
-    past = series[-(days + 1)]
+    past_date = dates[-(days + 1)]
+    past = closes[past_date]
     if past <= 0:
         return None
-    return (series[-1] - past) / past
+    try:
+        flows = net_cash_flows_since(load_drawdown_state(strict=False), past_date)
+    except Exception:
+        flows = 0.0
+    return (closes[dates[-1]] - flows - past) / past
 
 
 def drawdown_governor(equity: float) -> tuple[float, str | None]:
@@ -1052,17 +1165,18 @@ def drawdown_governor(equity: float) -> tuple[float, str | None]:
       • size_mult < 1.0   → de-risk new entries (graduated)
       • reject_reason set  → stop opening new positions entirely
 
-    Measures drawdown from the high-water mark (ratcheted on every call) and the
-    rolling weekly P&L. Existing positions are untouched — they ride to their own
-    exits. Fails OPEN: any error returns (1.0, None) so a data hiccup never
-    blocks trading.
+    Applies to EVERY strategy — an account-level halt has no exemptions.
+    FAILS CLOSED: if the drawdown can't be measured (unreadable state, bad
+    equity), new entries are refused. Exits are never routed through here.
     """
-    if not DRAWDOWN_GOVERNOR or equity <= 0:
+    if not DRAWDOWN_GOVERNOR:
         return 1.0, None
+    if equity <= 0:
+        return 0.0, "Drawdown governor: account equity unavailable — new entries blocked"
     try:
         hwm = update_high_water_mark(equity)
         if hwm <= 0:
-            return 1.0, None
+            return 0.0, "Drawdown governor: no usable high-water mark — new entries blocked"
         dd = (equity - hwm) / hwm              # <= 0
 
         # Hard stops first.
@@ -1081,8 +1195,27 @@ def drawdown_governor(equity: float) -> tuple[float, str | None]:
         if dd <= -DD_DERISK_HALF_PCT:
             return 0.50, None
         return 1.0, None
+    except Exception as e:
+        return 0.0, f"Drawdown governor unavailable ({e}) — new entries blocked"
+
+
+def drawdown_loss_budget(equity: float) -> float | None:
+    """
+    Dollars of FURTHER loss the account can take before it reaches the
+    DD_HALT_PCT floor below the effective high-water mark. None if unknown.
+
+    The drawdown halt only stops NEW entries; what bounds the account's total
+    loss is keeping the worst case of everything already open inside this
+    budget (see authorize_entry).
+    """
+    try:
+        hwm = effective_hwm(load_drawdown_state())
     except Exception:
-        return 1.0, None
+        return None
+    if hwm <= 0 or equity <= 0:
+        return None
+    floor = hwm * (1 - DD_HALT_PCT)
+    return round(equity - floor, 2)
 
 
 def drawdown_status(equity: float) -> dict:
@@ -1092,16 +1225,25 @@ def drawdown_status(equity: float) -> dict:
     we read it back (otherwise the very first call would report hwm=0).
     """
     mult, reject = drawdown_governor(equity)
-    hwm    = float(load_drawdown_state().get("hwm", 0) or 0)
+    try:
+        st = load_drawdown_state()
+    except Exception:
+        st = {}
+    hwm    = effective_hwm(st)
     dd_pct = round((equity - hwm) / hwm * 100, 2) if hwm > 0 and equity > 0 else 0.0
     weekly = _rolling_pnl_pct()
     return {
         "hwm":          round(hwm, 2),
+        "hwm_raw":      round(float(st.get("hwm", 0) or 0), 2),
+        "hwm_date":     st.get("hwm_date"),
+        "hwm_source":   st.get("hwm_source", "unrecorded (pre-provenance)"),
+        "cash_flows_recorded": len(st.get("cash_flows", []) or []),
         "drawdown_pct": dd_pct,
         "weekly_pct":   round(weekly * 100, 2) if weekly is not None else None,
         "size_mult":    mult,
         "halted":       reject is not None,
         "reason":       reject,
+        "loss_budget_to_floor": drawdown_loss_budget(equity),
     }
 
 
@@ -1135,13 +1277,67 @@ def _iv_size_mult(strategy: str | None, ticker: str) -> float:
 
 # ─── Full Pre-Trade Check ──────────────────────────────────────────────────────
 
+def _read_equity_strict() -> float:
+    """Account equity from a STRICT broker read (raises on failure)."""
+    balances = get_account_balance(strict=True)
+    return float(balances.get("total_equity", 0) or 0)
+
+
+def _exposure_snapshot(broker_positions: list[dict]):
+    from exposure import snapshot
+    return snapshot(broker_positions)
+
+
+def _account_halt_reason(equity: float, strategy: str | None) -> str | None:
+    """
+    Account-level reasons no NEW position may open, for ANY strategy:
+    operator halt, daily-loss halt, drawdown/weekly halt. No exemptions — these
+    protect the account, not a strategy's edge. Exits never consult this.
+    """
+    try:
+        from bot_control import control_block_reason
+        control_reject = control_block_reason(strategy)
+    except Exception as e:
+        control_reject = f"Operator control check failed ({e}) — new entries blocked"
+    if control_reject:
+        return control_reject
+    try:
+        if load_state().get("halted"):
+            return "Daily loss limit halt is active"
+    except Exception as e:
+        return f"Risk state unreadable ({e}) — new entries blocked"
+    dd_mult, dd_reject = drawdown_governor(equity)
+    return dd_reject
+
+
+def _exposure_reject(snap) -> str | None:
+    """Reject reason when open exposure makes any new risk unsafe."""
+    if snap.undefined:
+        desc = ", ".join(f"{i.underlying} {'/'.join(s for s in i.symbols if s)} ({i.source})"
+                         for i in snap.undefined[:4])
+        return (f"Undefined-risk exposure open ({desc}) — no new risk until it is "
+                f"closed or covered")
+    if snap.uncertain:
+        desc = ", ".join(f"{i.underlying} ({i.source}: {i.detail})" for i in snap.uncertain[:4])
+        return f"Unconfirmed exposure ({desc}) — no new risk until it is reconciled"
+    return None
+
+
 def pre_trade_check(ticker: str, strategy: str | None = None) -> dict:
     """
-    Run all risk checks before placing a trade.
+    Run all risk checks before selecting a contract for a new trade.
 
     `strategy` (optional) enables the per-strategy capital cap: the returned
     budget is clamped to that strategy's remaining allocation, and the trade
     is rejected outright if the strategy is already fully deployed.
+
+    FAILS CLOSED on essential state: if equity, the broker's positions, the
+    local books, the pending-order ledger, the operator control file or the
+    drawdown state can't be read, the trade is rejected. Regime, red-day, vega
+    and IV-sizing inputs are advisory market data and still fail open.
+
+    This is the SCREEN. The final gate — with the trade's actual worst-case
+    loss — is authorize_entry(), called immediately before the order is sent.
 
     Returns:
         {
@@ -1153,22 +1349,22 @@ def pre_trade_check(ticker: str, strategy: str | None = None) -> dict:
             "max_trade_loss": float,  # Worst-case per-trade loss ceiling ($)
         }
     """
-    # Get account data
-    balances = get_account_balance()
-    equity   = balances.get("total_equity", 0)
+    try:
+        equity = _read_equity_strict()
+    except Exception as e:
+        return _reject(f"Could not fetch account equity ({e})", equity=0, budget=0, pnl=0)
 
     if equity <= 0:
         return _reject("Could not fetch account equity", equity=0, budget=0, pnl=0)
 
     # Operator control (bot_control / external Discord bot): a MANUAL halt or a
     # paused strategy blocks new entries immediately. Cheap (local file) and
-    # checked first so it short-circuits before any network work. Fails open if
-    # the control file is unreadable.
+    # checked first. An unreadable control file BLOCKS (see bot_control).
     try:
         from bot_control import control_block_reason
         control_reject = control_block_reason(strategy)
-    except Exception:
-        control_reject = None
+    except Exception as e:
+        control_reject = f"Operator control check failed ({e}) — new entries blocked"
     if control_reject:
         return _reject(control_reject, equity=equity, budget=0, pnl=0)
 
@@ -1202,12 +1398,23 @@ def pre_trade_check(ticker: str, strategy: str | None = None) -> dict:
         )
 
     # Daily loss limit
-    halted, daily_pnl = check_daily_loss_limit(equity)
+    try:
+        halted, daily_pnl = check_daily_loss_limit(equity)
+    except Exception as e:
+        return _reject(f"Daily-loss state unavailable ({e}) — new entries blocked",
+                       equity=equity, budget=0, pnl=0)
     if halted:
         return _reject(
             f"Daily loss limit hit (P&L: ${daily_pnl:,.2f})",
             equity=equity, budget=0, pnl=daily_pnl
         )
+
+    # Drawdown governor — account-level, so it applies to EVERY strategy (the
+    # bounce strategy used to be exempt and kept opening risk through a 35%
+    # drawdown). Fails closed when the drawdown can't be measured.
+    dd_mult, dd_reject = drawdown_governor(equity)
+    if dd_reject:
+        return _reject(dd_reject, equity=equity, budget=0, pnl=daily_pnl)
 
     # Bear-market throttle — de-risk (and optionally pause longs) in a downtrend.
     size_mult, cap_mult, regime_reject = _bear_throttle(strategy, equity)
@@ -1223,43 +1430,57 @@ def pre_trade_check(ticker: str, strategy: str | None = None) -> dict:
         return _reject(red_reject, equity=equity, budget=0, pnl=daily_pnl)
     size_mult = min(size_mult, red_mult)
 
-    # Drawdown governor — protect profits from a slow multi-day bleed the daily
-    # halt misses. De-risks new entries as equity falls from its peak, then halts
-    # them past the hard limit. Bounce (bear-market offense) is exempt, same as
-    # the bear throttle, so it can still hunt capitulation in a deep drawdown.
-    if strategy in BEAR_THROTTLE_EXEMPT:
-        dd_mult, dd_reject = 1.0, None
-    else:
-        dd_mult, dd_reject = drawdown_governor(equity)
-    if dd_reject:
-        return _reject(dd_reject, equity=equity, budget=0, pnl=daily_pnl)
+    # Everything currently open, in flight, adopted, or held at the broker with
+    # no local owner — read strictly.
+    try:
+        broker_positions = get_open_positions(strict=True)
+        snap = _exposure_snapshot(broker_positions)
+    except Exception as e:
+        return _reject(f"Open exposure could not be determined ({e}) — new entries blocked",
+                       equity=equity, budget=0, pnl=daily_pnl)
+    exposure_reject = _exposure_reject(snap)
+    if exposure_reject:
+        return _reject(exposure_reject, equity=equity, budget=0, pnl=daily_pnl)
 
     # Max open positions — enforced PER TRADE TYPE so swing and day trades have
     # independent budgets (a full swing book doesn't block intraday day trades).
     # Caps come from the active tier (smaller accounts hold fewer positions) and
-    # are further shrunk in a bear regime (cap_mult < 1).
+    # are further shrunk in a bear regime (cap_mult < 1). Adopted/unclaimed
+    # broker positions occupy slots too.
     trade_type = trade_type_for(strategy)
     if cfg:
         base_cap = cfg["max_day_positions"] if trade_type == "day" else cfg["max_swing_positions"]
     else:
         base_cap = MAX_DAY_POSITIONS if trade_type == "day" else MAX_SWING_POSITIONS
     type_cap   = max(1, int(base_cap * cap_mult))
-    type_count = count_positions_by_type(trade_type)
+    try:
+        type_count = max(count_positions_by_type(trade_type), snap.count(trade_type))
+    except Exception as e:
+        return _reject(f"Position books unreadable ({e}) — new entries blocked",
+                       equity=equity, budget=0, pnl=daily_pnl)
     if type_count >= type_cap:
         return _reject(
             f"Max {trade_type} positions reached ({type_count}/{type_cap})",
             equity=equity, budget=0, pnl=daily_pnl
         )
 
-    # Duplicate position guard
-    if is_already_in_position(ticker):
+    # Duplicate position guard — broker holdings, plus anything open, adopted,
+    # reserved or in flight on this underlying in any local record.
+    try:
+        dup = (is_already_in_position(ticker, broker_positions)
+               or ticker.upper() in set(snap.underlyings())
+               or any(i.underlying == ticker.upper() for i in snap.items if i.source == "reservation"))
+    except Exception as e:
+        return _reject(f"Duplicate-position check failed ({e})",
+                       equity=equity, budget=0, pnl=daily_pnl)
+    if dup:
         return _reject(
             f"Already in position on {ticker}",
             equity=equity, budget=0, pnl=daily_pnl
         )
 
     # Correlation / concentration guard — don't stack the book into one cluster.
-    concentration = concentration_reject(ticker)
+    concentration = concentration_reject(ticker, extra_underlyings=snap.underlyings())
     if concentration:
         return _reject(concentration, equity=equity, budget=0, pnl=daily_pnl)
 
@@ -1297,10 +1518,107 @@ def pre_trade_check(ticker: str, strategy: str | None = None) -> dict:
         "equity":   equity,
         "budget":   budget,
         "daily_pnl": daily_pnl,
-        # Worst-case per-trade loss ceiling (dollars). Sizing for defined-risk
-        # structures clamps against this so one gap can't consume the daily halt.
+        # Worst-case per-trade loss ceiling (dollars). Sizing for EVERY structure
+        # (spreads AND long premium) clamps against this.
         "max_trade_loss": round(max_trade_loss_dollars(equity), 2),
+        "open_worst_case": snap.total_worst_case,
     }
+
+
+RISK_GATE_FILE = "risk_gate"     # lock name only — serializes final entry authorizations
+
+
+def authorize_entry(ticker: str, strategy: str, worst_case_loss: float,
+                    key: str | None = None) -> dict:
+    """
+    FINAL gate, called immediately before an opening order is sent, with the
+    trade's actual worst-case loss (long premium: debit × qty × 100 plus fees;
+    defined-risk spread: max loss × qty).
+
+    Re-checks the account-level halts (they may have tripped since the screen),
+    the per-trade loss cap, and the loss budget to the drawdown floor:
+
+        open worst case + this trade's worst case  <=  equity − HWM × (1 − DD_HALT_PCT)
+
+    That last check is what makes the 13% drawdown limit a bound on account
+    LOSS rather than only a switch that stops new entries: the drawdown halt
+    stops entries, but positions opened before it trips can keep losing. With
+    every structure's worst case inside the remaining budget, the positions
+    open at any time cannot jointly take the account below the floor (fees,
+    assignment and exercise mechanics aside).
+
+    Runs under a cross-process lock and records a reservation, so two strategy
+    processes can't both spend the same budget. The caller must call
+    release_entry(key) once the resulting position is in its book (or the
+    order resolved with no fill). Reservations also expire on their own.
+    """
+    import uuid as _uuid
+    from exposure import add_reservation
+    key = key or f"{strategy}-{ticker}-{_uuid.uuid4().hex[:8]}"
+    try:
+        wc = float(worst_case_loss)
+    except (TypeError, ValueError):
+        wc = -1.0
+    if not (wc > 0) or wc != wc:
+        return _reject(f"Worst-case loss for {ticker} not computable ({worst_case_loss!r})",
+                       equity=0, budget=0, pnl=0)
+    try:
+        equity = _read_equity_strict()
+    except Exception as e:
+        return _reject(f"Could not fetch account equity ({e})", equity=0, budget=0, pnl=0)
+    if equity <= 0:
+        return _reject("Could not fetch account equity", equity=0, budget=0, pnl=0)
+
+    halt = _account_halt_reason(equity, strategy)
+    if halt:
+        return _reject(halt, equity=equity, budget=0, pnl=0)
+    if strategy in RETIRED_STRATEGIES or strategy in PAUSED_STRATEGIES:
+        return _reject(f"{strategy} is not accepting new entries", equity=equity, budget=0, pnl=0)
+
+    cap = max_trade_loss_dollars(equity)
+    if wc > cap:
+        return _reject(f"Worst-case loss ${wc:,.0f} exceeds per-trade cap ${cap:,.0f}",
+                       equity=equity, budget=0, pnl=0)
+
+    try:
+        broker_positions = get_open_positions(strict=True)
+    except Exception as e:
+        return _reject(f"Broker positions unreadable ({e})", equity=equity, budget=0, pnl=0)
+
+    try:
+        with file_lock(RISK_GATE_FILE):
+            snap = _exposure_snapshot(broker_positions)
+            reason = _exposure_reject(snap)
+            if reason:
+                return _reject(reason, equity=equity, budget=0, pnl=0)
+            if DRAWDOWN_GOVERNOR:
+                budget_left = drawdown_loss_budget(equity)
+                if budget_left is None:
+                    return _reject("Loss budget to the drawdown floor is unknown",
+                                   equity=equity, budget=0, pnl=0)
+                if snap.total_worst_case + wc > budget_left:
+                    return _reject(
+                        f"Worst case of open positions ${snap.total_worst_case:,.0f} + this trade "
+                        f"${wc:,.0f} exceeds the ${max(budget_left, 0):,.0f} left before the "
+                        f"{DD_HALT_PCT:.0%} drawdown floor",
+                        equity=equity, budget=0, pnl=0)
+            add_reservation(key, strategy, ticker, wc, trade_type_for(strategy))
+    except Exception as e:
+        return _reject(f"Entry authorization failed ({e})", equity=equity, budget=0, pnl=0)
+
+    return {"approved": True, "reason": "authorized", "key": key, "equity": equity,
+            "worst_case": round(wc, 2), "budget": 0, "daily_pnl": 0}
+
+
+def release_entry(key: str | None) -> None:
+    """Drop an authorize_entry reservation. Safe to call twice / with None."""
+    if not key:
+        return
+    try:
+        from exposure import release_reservation
+        release_reservation(key)
+    except Exception as e:
+        print(f"[RiskManager] could not release reservation {key}: {e}")
 
 
 def record_trade(ticker: str):
@@ -1401,3 +1719,26 @@ def _reject(reason: str, equity: float, budget: float, pnl: float) -> dict:
         "budget":    budget,
         "daily_pnl": pnl,
     }
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="Risk-manager operator utilities")
+    sub = ap.add_subparsers(dest="cmd")
+    cf = sub.add_parser("record-cash-flow",
+                        help="Record an external deposit (+) or withdrawal (-) so the drawdown "
+                             "governor does not treat it as trading performance")
+    cf.add_argument("--amount", type=float, required=True)
+    cf.add_argument("--date", required=True, help="YYYY-MM-DD the cash moved")
+    cf.add_argument("--note", required=True)
+    sub.add_parser("drawdown-status", help="Print the drawdown governor state (needs broker equity)")
+    a = ap.parse_args()
+    if a.cmd == "record-cash-flow":
+        st = record_cash_flow(a.amount, a.date, a.note)
+        print(json.dumps({"hwm": st.get("hwm"), "hwm_date": st.get("hwm_date"),
+                          "effective_hwm": effective_hwm(st),
+                          "cash_flows": st.get("cash_flows")}, indent=2))
+    elif a.cmd == "drawdown-status":
+        print(json.dumps(drawdown_status(_read_equity_strict()), indent=2, default=str))
+    else:
+        ap.print_help()

@@ -1601,8 +1601,14 @@ function renderStrategyStats() {
     const s = t.strategy || 'unknown';
     const g = get(s);
     g.trades++;
-    if ((t.pnl_dollar || 0) >= 0) g.wins++;
-    g.pnl += (t.pnl_dollar || 0);
+    // Unknown P&L (exit never confirmed) is neither a win nor $0.
+    if (t.pnl_status === 'unknown' || t.pnl_dollar === null || t.pnl_dollar === undefined) {
+      g.unknown = (g.unknown || 0) + 1;
+    } else {
+      g.known = (g.known || 0) + 1;
+      if (t.pnl_dollar > 0) g.wins++;
+      g.pnl += t.pnl_dollar;
+    }
     if (t.exit_time && (!g.last || t.exit_time > g.last)) g.last = t.exit_time;
   });
   traded.forEach(d => {
@@ -1618,7 +1624,7 @@ function renderStrategyStats() {
 
   const rows = sorted.map(([strat, g]) => {
     const display = strat.replace(/_/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
-    const wr      = g.trades ? Math.round(g.wins / g.trades * 100) + '%' : '—';
+    const wr      = g.known ? Math.round(g.wins / g.known * 100) + '%' + (g.unknown ? ` (+${g.unknown} unknown)` : '') : '—';
     const pnlStr  = g.trades ? ((g.pnl >= 0 ? '+$' : '-$') + Math.abs(g.pnl).toLocaleString('en', {maximumFractionDigits: 0})) : '—';
     const pnlCls  = g.trades ? (g.pnl >= 0 ? 'up' : 'dn') : 'mu';
     const avgScr  = g.scores.length ? (g.scores.reduce((a,c)=>a+c,0)/g.scores.length).toFixed(0) : '—';

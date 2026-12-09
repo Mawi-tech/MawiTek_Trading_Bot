@@ -205,8 +205,15 @@ def get_orders_today() -> list[dict]:
 _WORKING_ORDER_STATUSES = {"open", "pending", "partially_filled", "submitted", "accepted", "calculated", "queued"}
 
 
-def get_open_orders() -> list[dict]:
-    """All currently working (cancelable) orders. MOCK_MODE returns []."""
+def get_open_orders(strict: bool = False) -> list[dict]:
+    """
+    All currently working (cancelable) orders. MOCK_MODE returns [].
+
+    strict=True raises BrokerReadError on a failed read. Callers that use the
+    answer to decide whether it is safe to SEND an order (e.g. "is a close for
+    this leg already working?") must pass strict, or a transient failure reads
+    as "nothing working" and a duplicate order goes out.
+    """
     if MOCK_MODE:
         return []
 
@@ -221,7 +228,26 @@ def get_open_orders() -> list[dict]:
         ]
     except Exception as e:
         print(f"[Tradier] Error fetching open orders: {e}")
+        if strict:
+            raise BrokerReadError(f"open-orders read failed: {e}") from e
         return []
+
+
+def working_order_symbols(orders: list[dict]) -> set[str]:
+    """Every option symbol with a working order, including multileg legs."""
+    out: set[str] = set()
+    for o in orders or []:
+        if not isinstance(o, dict):
+            continue
+        if o.get("option_symbol"):
+            out.add(str(o["option_symbol"]))
+        legs = o.get("leg") or []
+        if isinstance(legs, dict):
+            legs = [legs]
+        for leg in legs:
+            if isinstance(leg, dict) and leg.get("option_symbol"):
+                out.add(str(leg["option_symbol"]))
+    return out
 
 
 # ─── Options Chain ─────────────────────────────────────────────────────────────
@@ -413,6 +439,43 @@ def get_market_clock() -> dict:
         return {}
 
 
+_calendar_cache: dict = {}   # (year, month) -> (fetched_ts, [day dicts])
+MARKET_CALENDAR_TTL_SEC = 6 * 3600
+
+
+def get_market_calendar(year: int, month: int) -> list[dict]:
+    """
+    Tradier /markets/calendar for one month: a list of
+        {"date": "YYYY-MM-DD", "status": "open"|"closed",
+         "open": {"start": "09:30", "end": "16:00"}, ...}
+    This is where half-days show up (end "13:00"), which the clock alone
+    only reveals once the session is already over.
+
+    Cached per month. MOCK_MODE or any error returns [] (not cached), so
+    callers fall back to their rule-based calendar.
+    """
+    if MOCK_MODE:
+        return []
+    key = (int(year), int(month))
+    now = time.time()
+    hit = _calendar_cache.get(key)
+    if hit and now - hit[0] < MARKET_CALENDAR_TTL_SEC:
+        return hit[1]
+    try:
+        r = requests.get(f"{BASE_URL}/markets/calendar", headers=HEADERS,
+                         params={"month": f"{int(month):02d}", "year": str(int(year))},
+                         timeout=10)
+        r.raise_for_status()
+        days = _safe_inner(r.json().get("calendar", {}) or {}, "days", "day")
+        days = [d for d in days if isinstance(d, dict) and d.get("date")]
+        if days:
+            _calendar_cache[key] = (now, days)
+        return days
+    except Exception as e:
+        print(f"[Tradier] Error fetching market calendar {year}-{month:02d}: {e}")
+        return []
+
+
 def market_open_now() -> bool | None:
     """
     Is the equity session actually open right now, per the broker?
@@ -459,6 +522,26 @@ def get_chain_greeks(underlying: str, expiration: str) -> dict[str, dict]:
     except Exception as e:
         print(f"[Tradier] Error fetching greeks for {underlying} {expiration}: {e}")
     return out
+
+
+def get_quote_record(ticker: str) -> dict | None:
+    """
+    The raw /markets/quotes record for one symbol (bid, ask, last, and the
+    bid_date / ask_date / trade_date timestamps), or None. Unlike get_quote,
+    nothing is substituted: a caller that needs to know HOW OLD a price is
+    reads it from here. MOCK_MODE returns None.
+    """
+    if MOCK_MODE:
+        return None
+    try:
+        r = requests.get(f"{BASE_URL}/markets/quotes", headers=HEADERS,
+                         params={"symbols": ticker}, timeout=10)
+        r.raise_for_status()
+        q = r.json().get("quotes", {}).get("quote", {})
+        return q if isinstance(q, dict) and q else None
+    except Exception as e:
+        print(f"[Tradier] Error fetching quote record for {ticker}: {e}")
+        return None
 
 
 def get_quote(ticker: str) -> float:
@@ -559,6 +642,108 @@ def place_option_order(
         return {"status": "error", "error": str(e)}
 
 
+MULTILEG_ORDER_TYPES = {"market", "debit", "credit", "even"}
+MULTILEG_MAX_LEGS = 4   # the documented request schema defines legs [0]..[3]
+
+
+def place_multileg_order(
+    symbol: str,
+    legs: list[dict],
+    order_type: str = "market",
+    price: float | None = None,
+    duration: str = "day",
+    tag: str | None = None,
+) -> dict:
+    """
+    Place ONE multileg option order (spread / condor / straddle) so the broker
+    executes the legs as a package instead of the bot legging in one order at a
+    time. Legging is how a construction ends up half-built: a later leg fails
+    after an earlier one filled.
+
+    Request shape per the Tradier Place Order reference (MultilegOrderRequest,
+    checked 2026-09-23 at docs.tradier.com/reference/brokerage-api-trading-place-order):
+        class=multileg, symbol=<underlying>, type=market|debit|credit|even,
+        duration=day|gtc|pre|post, price=<net limit> (required for debit/credit),
+        option_symbol[i], side[i], quantity[i]  for i = 0..3, tag.
+
+    `legs` = [{"option_symbol": str, "side": "buy_to_open"|..., "quantity": int}].
+    Sandbox acceptance of multileg orders is NOT documented; a rejection comes
+    back as a normal error/rejected order with zero fills, which is safe.
+    """
+    if MOCK_MODE:
+        msg = "MOCK_MODE: cannot place real orders without TRADIER_API_KEY"
+        print(f"[Tradier] {msg} | Would have placed multileg {symbol} x{len(legs)} legs")
+        return {"status": "error", "error": msg}
+
+    payload, err = _multileg_payload(symbol, legs, order_type, price, duration, tag)
+    if err:
+        return {"status": "error", "error": err}
+
+    url = f"{BASE_URL}/accounts/{TRADIER_ACCOUNT_ID}/orders"
+    try:
+        r = requests.post(url, headers=HEADERS, data=payload, timeout=10)
+        r.raise_for_status()
+        order = r.json().get("order", {}) or {}
+        print(f"[Tradier] Multileg order placed | {symbol} {len(legs)} legs | "
+              f"type {order_type} | Status: {order.get('status')} | ID: {order.get('id')}")
+        return order
+    except requests.exceptions.HTTPError as e:
+        print(f"[Tradier] HTTP error placing multileg order: {e} | Response: {r.text}")
+        return {"status": "error", "error": str(e)}
+    except Exception as e:
+        print(f"[Tradier] Error placing multileg order: {e}")
+        return {"status": "error", "error": str(e)}
+
+
+def _multileg_payload(symbol: str, legs: list[dict], order_type: str, price: float | None,
+                      duration: str, tag: str | None) -> tuple[dict, str | None]:
+    """Validated form payload for a multileg order, or (None, error)."""
+    if order_type not in MULTILEG_ORDER_TYPES:
+        return None, f"invalid multileg type {order_type!r}"
+    if not 2 <= len(legs) <= MULTILEG_MAX_LEGS:
+        return None, f"multileg needs 2-{MULTILEG_MAX_LEGS} legs, got {len(legs)}"
+    if order_type in ("debit", "credit") and not (price and price > 0):
+        return None, f"{order_type} multileg order requires a positive price"
+    payload = {"class": "multileg", "symbol": symbol, "type": order_type, "duration": duration}
+    if order_type in ("debit", "credit"):
+        payload["price"] = str(round(float(price), 2))
+    for i, leg in enumerate(legs):
+        payload[f"option_symbol[{i}]"] = leg["option_symbol"]
+        payload[f"side[{i}]"] = leg["side"]
+        payload[f"quantity[{i}]"] = str(int(leg["quantity"]))
+    if tag:
+        clean = "".join(c for c in tag if c.isalnum() or c == "-")[:255]
+        if clean:
+            payload["tag"] = clean
+    return payload, None
+
+
+def preview_multileg_order(symbol: str, legs: list[dict], order_type: str = "market",
+                           price: float | None = None, duration: str = "day") -> dict:
+    """
+    Ask the broker to VALIDATE a multileg order without submitting it
+    (Tradier: `preview=true` — "validates the order without submitting it";
+    all validation rules and buying-power checks run and fees are returned).
+    Nothing is placed. Used to check that the account/environment accepts the
+    multileg orders iv_rank_bot sends. MOCK_MODE refuses.
+    """
+    if MOCK_MODE:
+        return {"status": "error", "error": "MOCK_MODE: no broker to preview against"}
+    payload, err = _multileg_payload(symbol, legs, order_type, price, duration, None)
+    if err:
+        return {"status": "error", "error": err}
+    payload["preview"] = "true"
+    url = f"{BASE_URL}/accounts/{TRADIER_ACCOUNT_ID}/orders"
+    try:
+        r = requests.post(url, headers=HEADERS, data=payload, timeout=10)
+        body = r.json() if r.content else {}
+        if r.status_code >= 400:
+            return {"status": "error", "http_status": r.status_code, "response": body}
+        return {"status": "ok", "response": body.get("order", body)}
+    except Exception as e:
+        return {"status": "error", "error": str(e)}
+
+
 def get_order_status(order_id: str | int) -> dict:
     """
     Fetch the current state of a single order by ID.
@@ -588,11 +773,15 @@ def get_order_status(order_id: str | int) -> dict:
         return {"status": "error", "error": str(e)}
 
 
-def find_orders_by_tag(tag: str) -> list[dict]:
+def find_orders_by_tag(tag: str, strict: bool = False) -> list[dict]:
     """
     Return all orders (open or historical for the session) carrying a given
     client tag. Used for idempotency — after a crash the bot can check
     whether the order it was about to place already exists at the broker.
+
+    strict=True raises BrokerReadError when the lookup itself fails. Recovery
+    must pass it: "lookup failed" and "no such order" are different answers,
+    and treating the first as the second drops an order that may have filled.
     """
     if MOCK_MODE or not tag:
         return []
@@ -606,6 +795,8 @@ def find_orders_by_tag(tag: str) -> list[dict]:
         return [o for o in orders if isinstance(o, dict) and str(o.get("tag", "")) == clean]
     except Exception as e:
         print(f"[Tradier] Error searching orders by tag: {e}")
+        if strict:
+            raise BrokerReadError(f"order lookup by tag failed: {e}") from e
         return []
 
 
