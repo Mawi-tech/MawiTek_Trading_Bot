@@ -5,7 +5,7 @@ Multi-strategy options trading bot with a live dashboard, risk management, and b
 ![Python](https://img.shields.io/badge/Python-3.10+-3776AB?logo=python&logoColor=white)
 [![Tests](https://github.com/Mawi-tech/MawiTek_Trading_Bot/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/Mawi-tech/MawiTek_Trading_Bot/actions/workflows/tests.yml)
 ![Broker](https://img.shields.io/badge/broker-Tradier-0a7cff)
-![License](https://img.shields.io/badge/license-All%20Rights%20Reserved-red)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 > ⚠️ **Disclaimer:** Educational / personal project. Trades against the Tradier **sandbox** (paper money) by default. Options trading carries substantial risk — nothing here is financial advice. Use at your own risk.
 
@@ -307,6 +307,7 @@ Every event also lands in `events.json` so the dashboard's Strategies tab shows 
 
 ## License
 
-© 2026 MawiTek. **All rights reserved.** The source is published for portfolio and
-evaluation purposes only — see [LICENSE](LICENSE). It may not be copied, modified,
-reused, redistributed, or run without prior written permission.
+Released under the [MIT License](LICENSE). © 2026 MawiTek.
+
+The bundled `chart.umd.js` is [Chart.js](https://www.chartjs.org) v4.4.1, also MIT-licensed;
+its notice is kept at the top of the file.
