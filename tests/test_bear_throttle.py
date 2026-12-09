@@ -89,17 +89,17 @@ def test_pre_trade_check_bear_halves_budget(monkeypatch):
 
 
 def test_pre_trade_check_bear_tightens_position_cap(monkeypatch):
-    # Swing cap 7 → int(7*0.6)=4 in a bear regime, so 4 open positions is full.
-    _stub_checks(monkeypatch, positions=4)
+    # Swing cap 15 → int(15*0.6)=9 in a bear regime, so 9 open positions is full.
+    _stub_checks(monkeypatch, positions=9)
     monkeypatch.setattr(mr, "is_bear_market", lambda: True)
     monkeypatch.setattr(rm, "BEAR_PAUSE_LONGS", False)
     res = rm.pre_trade_check("AAPL", strategy="pead")
     assert not res["approved"]
-    assert "4/4" in res["reason"]
+    assert "9/9" in res["reason"]
 
 
 def test_pre_trade_check_bull_keeps_full_cap(monkeypatch):
-    # Same 4 positions are fine in a bull regime (cap stays 7).
+    # Same 4 positions are fine in a bull regime (cap stays 15).
     _stub_checks(monkeypatch, positions=4)
     monkeypatch.setattr(mr, "is_bear_market", lambda: False)
     res = rm.pre_trade_check("AAPL", strategy="pead")

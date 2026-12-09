@@ -74,7 +74,7 @@ MAX_TRADE_LOSS_PCT    = 0.015   # No single trade may risk more than 1.5% of equ
 # the whole process). Set BEAR_REGIME_THROTTLE=False to disable entirely.
 BEAR_REGIME_THROTTLE = True     # master switch
 BEAR_SIZE_MULT       = 0.5      # bear regime: halve the per-trade budget
-BEAR_POSITION_MULT   = 0.6      # bear regime: ~40% fewer slots (swing 7->4, day 5->3)
+BEAR_POSITION_MULT   = 0.6      # bear regime: ~40% fewer slots (swing 15->9, day 10->6)
 BEAR_PAUSE_LONGS     = False    # if True, refuse NEW long-directional entries outright
 # Strategies whose entries are outright long bets (the ones paused when
 # BEAR_PAUSE_LONGS is on). Premium-selling (iv_rank) and intraday (hft) are only
@@ -124,8 +124,8 @@ DRAWDOWN_STATE_FILE   = "drawdown_state.json"
 # catalyst calls / IV-rank spreads) can never use up the slots the intraday
 # day-trading strategy needs — and vice versa. Each is counted and capped on its
 # own. Tune these independently.
-MAX_SWING_POSITIONS = 8         # catalyst + iv_rank + pead + bounce (multi-day holds)
-MAX_DAY_POSITIONS   = 5         # hft_intraday (0-DTE, flat by EOD)
+MAX_SWING_POSITIONS = 15        # catalyst + iv_rank + pead + bounce (multi-day holds)
+MAX_DAY_POSITIONS   = 10        # hft_intraday (0-DTE, flat by EOD)
 MAX_OPEN_POSITIONS  = MAX_SWING_POSITIONS + MAX_DAY_POSITIONS   # combined (dashboard/back-compat)
 
 # Which strategies count as which book.

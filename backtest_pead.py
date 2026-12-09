@@ -63,7 +63,7 @@ MIN_DTE_EXIT       = 3         # bail when this few calendar days remain
 COOLDOWN_DAYS      = 5         # don't re-enter the same name for N trading days
 
 COMMISSION_PER_CONTRACT = 0.65
-MAX_CONCURRENT          = 8     # mirrors risk_manager.MAX_SWING_POSITIONS (shared with iv_rank etc. live)
+MAX_CONCURRENT          = 15    # mirrors risk_manager.MAX_SWING_POSITIONS (shared with iv_rank etc. live)
 
 DEFAULT_UNIVERSE = [
     "AAPL", "MSFT", "NVDA", "AMD", "TSLA", "META", "AMZN", "GOOGL",
