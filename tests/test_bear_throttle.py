@@ -59,10 +59,10 @@ def test_throttle_fails_open_on_regime_error(monkeypatch):
 # ── pre_trade_check integration ──────────────────────────────────────────────
 
 def _stub_checks(monkeypatch, positions=0):
-    monkeypatch.setattr(rm, "get_account_balance", lambda: {"total_equity": 100_000})
+    monkeypatch.setattr(rm, "get_account_balance", lambda **k: {"total_equity": 100_000})
     monkeypatch.setattr(rm, "check_daily_loss_limit", lambda eq: (False, 0.0))
-    monkeypatch.setattr(rm, "is_already_in_position", lambda t: False)
-    monkeypatch.setattr(rm, "concentration_reject", lambda t: None)
+    monkeypatch.setattr(rm, "is_already_in_position", lambda t, *a, **k: False)
+    monkeypatch.setattr(rm, "concentration_reject", lambda t, **k: None)
     monkeypatch.setattr(rm, "_strategy_budget", lambda strat, eq, b: (b, None))
     monkeypatch.setattr(rm, "count_positions_by_type", lambda tt: positions)
     # Isolate the drawdown governor — these tests exercise the bear throttle, and
@@ -89,17 +89,17 @@ def test_pre_trade_check_bear_halves_budget(monkeypatch):
 
 
 def test_pre_trade_check_bear_tightens_position_cap(monkeypatch):
-    # Swing cap 7 → int(7*0.6)=4 in a bear regime, so 4 open positions is full.
-    _stub_checks(monkeypatch, positions=4)
+    # Swing cap 15 → int(15*0.6)=9 in a bear regime, so 9 open positions is full.
+    _stub_checks(monkeypatch, positions=9)
     monkeypatch.setattr(mr, "is_bear_market", lambda: True)
     monkeypatch.setattr(rm, "BEAR_PAUSE_LONGS", False)
     res = rm.pre_trade_check("AAPL", strategy="pead")
     assert not res["approved"]
-    assert "4/4" in res["reason"]
+    assert "9/9" in res["reason"]
 
 
 def test_pre_trade_check_bull_keeps_full_cap(monkeypatch):
-    # Same 4 positions are fine in a bull regime (cap stays 7).
+    # Same 4 positions are fine in a bull regime (cap stays 15).
     _stub_checks(monkeypatch, positions=4)
     monkeypatch.setattr(mr, "is_bear_market", lambda: False)
     res = rm.pre_trade_check("AAPL", strategy="pead")

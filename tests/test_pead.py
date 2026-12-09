@@ -187,8 +187,8 @@ def test_pead_has_capital_allocation():
 def test_swing_cap_has_room_for_pead():
     # MAX_SWING_POSITIONS covers catalyst + iv_rank + pead + bounce. Was 7
     # before the bounce strategy was added; bumped to 8 to give bounce its slot
-    # without crowding out the other swings.
-    assert rm.MAX_SWING_POSITIONS == 8
+    # without crowding out the other swings; raised to 15 (standard tier) in 2026-12.
+    assert rm.MAX_SWING_POSITIONS == 15
 
 
 def test_swing_count_includes_pead_book(tmp_path, monkeypatch):

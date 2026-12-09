@@ -46,10 +46,23 @@ def test_pause_unknown_strategy_rejected():
         bc.pause_strategy("not_a_strategy")
 
 
-def test_control_block_reason_fails_open(monkeypatch):
-    # An unreadable control file must NEVER block trading.
-    monkeypatch.setattr(bc, "load_control", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert bc.control_block_reason("iv_rank") is None
+def test_control_block_reason_fails_closed_on_unreadable_file(monkeypatch):
+    # An unreadable control file may be the one holding a manual halt: reading
+    # it as "no halt" would silently lift it. New entries are blocked instead.
+    monkeypatch.setattr(bc, "load_control",
+                        lambda strict=False: (_ for _ in ()).throw(RuntimeError("boom")))
+    reason = bc.control_block_reason("iv_rank")
+    assert reason and "unreadable" in reason
+
+
+def test_corrupt_control_file_blocks_entries():
+    with open("control_state.json", "w") as f:
+        f.write('{"manual_halt": tr')          # truncated write
+    assert "unreadable" in bc.control_block_reason("pead")
+
+
+def test_missing_control_file_does_not_block():
+    assert bc.control_block_reason("pead") is None
 
 
 def test_paused_list_sanitized(monkeypatch):
@@ -63,10 +76,10 @@ def test_paused_list_sanitized(monkeypatch):
 # ── pre_trade_check integration ──────────────────────────────────────────────
 
 def _stub(monkeypatch):
-    monkeypatch.setattr(rm, "get_account_balance", lambda: {"total_equity": 100_000})
+    monkeypatch.setattr(rm, "get_account_balance", lambda **k: {"total_equity": 100_000})
     monkeypatch.setattr(rm, "check_daily_loss_limit", lambda eq: (False, 0.0))
-    monkeypatch.setattr(rm, "is_already_in_position", lambda t: False)
-    monkeypatch.setattr(rm, "concentration_reject", lambda t: None)
+    monkeypatch.setattr(rm, "is_already_in_position", lambda t, *a, **k: False)
+    monkeypatch.setattr(rm, "concentration_reject", lambda t, **k: None)
     monkeypatch.setattr(rm, "_strategy_budget", lambda s, e, b: (b, None))
     monkeypatch.setattr(rm, "count_positions_by_type", lambda tt: 0)
     monkeypatch.setattr(mr, "is_bear_market", lambda: False)

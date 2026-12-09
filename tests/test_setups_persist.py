@@ -118,9 +118,9 @@ def test_old_and_new_setups_coexist_recent_first(tmp_path, monkeypatch):
     assert out[0]["ticker"] == "NEW"         # most-recently-seen first
 
 
-def test_max_open_positions_is_thirteen():
-    # 8 swing (catalyst + iv_rank + pead + bounce) + 5 day (hft) = 13
-    assert rm.MAX_OPEN_POSITIONS == 13
+def test_max_open_positions_is_twenty_five():
+    # 15 swing (catalyst + iv_rank + pead + bounce) + 10 day (hft) = 25
+    assert rm.MAX_OPEN_POSITIONS == 25
 
 
 def test_risk_per_trade_raised():

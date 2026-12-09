@@ -45,7 +45,11 @@ if sys.platform == "win32":
         sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
         sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
-LOG_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+# MAWITEK_LOG_DIR lets the test suite (and any sandboxed tool run) point every
+# logger at a scratch directory. Without it, importing any bot module from a
+# test appended to the production logs/ files.
+LOG_DIR = (os.environ.get("MAWITEK_LOG_DIR")
+           or os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs"))
 TRADE_LOG = os.path.join(LOG_DIR, "trades.jsonl")
 
 # Shared format — wide enough to align component names nicely

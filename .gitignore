@@ -129,3 +129,12 @@ regime_grid.csv
 
 # Adopted orphan positions (machine-local, holds real account holdings)
 adopted_positions.json
+
+# Backtest run outputs (reproducible from metadata; machine-local)
+backtest_runs/
+
+# Runtime ledgers added 2026-09 (machine-local state)
+order_attribution.json
+risk_reservations.json
+orphan_scan_state.json
+reports/

@@ -25,8 +25,8 @@ def test_unknown_defaults_to_swing():
 
 def test_caps_sum_to_total():
     # Swing book holds 4 strategies (catalyst + iv_rank + pead + bounce); day = hft.
-    assert rm.MAX_SWING_POSITIONS == 8
-    assert rm.MAX_DAY_POSITIONS == 5
+    assert rm.MAX_SWING_POSITIONS == 15
+    assert rm.MAX_DAY_POSITIONS == 10
     assert rm.MAX_OPEN_POSITIONS == rm.MAX_SWING_POSITIONS + rm.MAX_DAY_POSITIONS
 
 

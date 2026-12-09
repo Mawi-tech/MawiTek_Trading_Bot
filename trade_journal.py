@@ -81,6 +81,8 @@ def record_closed_trade(
     strategy: str = "unknown",
     pnl_dollar: float | None = None,
     pnl_pct: float | None = None,
+    pnl_status: str = "computed",
+    provenance: dict | None = None,
 ) -> dict:
     """
     Append a closed-trade record to closed_trades.json.
@@ -93,11 +95,22 @@ def record_closed_trade(
     you buy it back CHEAPER than the credit received). Those callers pass
     `pnl_dollar` and `pnl_pct` explicitly and we use them verbatim; here
     entry_price/exit_price are stored as the net credit/debit for reference.
+
+    pnl_status="unknown" records the close with pnl_dollar/pnl_pct = None:
+    the position is gone but its exit price was never confirmed (closed
+    outside the bot, expired, or a fill price the broker did not report).
+    Recording such a close as $0 used to make it count as a breakeven trade
+    and hide real losses from every report.
+
+    `provenance` carries how the numbers were obtained (fill-price sources,
+    data quality) so derived reports can separate confirmed from estimated.
     """
-    if pnl_dollar is None:
-        pnl_dollar = (exit_price - entry_price) * 100 * quantity  # options multiplier
-    if pnl_pct is None:
-        pnl_pct = ((exit_price - entry_price) / entry_price * 100) if entry_price > 0 else 0.0
+    unknown = pnl_status == "unknown"
+    if not unknown:
+        if pnl_dollar is None:
+            pnl_dollar = (exit_price - entry_price) * 100 * quantity  # options multiplier
+        if pnl_pct is None:
+            pnl_pct = ((exit_price - entry_price) / entry_price * 100) if entry_price > 0 else 0.0
 
     # Hold duration in hours (best effort — entry_time may be missing for legacy positions)
     hold_hours: float | None = None
@@ -123,21 +136,24 @@ def record_closed_trade(
         "underlying":     underlying,
         "strategy":       strategy,
         "trade_type":     classify_trade_type(strategy, dte_at_exit),
-        "entry_price":    round(entry_price, 4),
-        "exit_price":     round(exit_price, 4),
+        "entry_price":    round(entry_price, 4) if entry_price is not None else None,
+        "exit_price":     round(exit_price, 4) if exit_price is not None else None,
         "quantity":       quantity,
         "expiration":     expiration,
         "entry_time":     entry_time,
         "exit_time":      now_est().isoformat(),
         "hold_hours":     hold_hours,
         "dte_at_exit":    dte_at_exit,
-        "pnl_dollar":     round(pnl_dollar, 2),
-        "pnl_pct":        round(pnl_pct, 2),
+        "pnl_dollar":     None if unknown else round(pnl_dollar, 2),
+        "pnl_pct":        None if unknown else round(pnl_pct, 2),
+        "pnl_status":     pnl_status,
         "exit_reason":    exit_reason,
         "earnings_date":  earnings_date,
         "setup_score":    setup_score,
         "signals":        signals or {},
     }
+    if provenance:
+        record["provenance"] = provenance
 
     # Lock the whole load→append→write so two strategy processes journaling a
     # close at the same moment can't both read the old list and one overwrite
@@ -147,10 +163,10 @@ def record_closed_trade(
             trades = load_closed_trades()
             trades.append(record)
             atomic_write_json(CLOSED_TRADES_FILE, trades)
-        print(
-            f"[TradeJournal] Recorded closed trade | {option_symbol} | "
-            f"P&L: ${pnl_dollar:+,.2f} ({pnl_pct:+.1f}%) | Reason: {exit_reason}"
-        )
+        pnl_txt = ("P&L: UNKNOWN" if unknown
+                   else f"P&L: ${pnl_dollar:+,.2f} ({pnl_pct:+.1f}%)")
+        print(f"[TradeJournal] Recorded closed trade | {option_symbol} | {pnl_txt} | "
+              f"Reason: {exit_reason}")
         # Trade is now in the journal → let the signal service broadcast it to
         # every configured server. Best-effort, off-thread; never blocks or
         # breaks the close if the feed/distributor has a problem.
@@ -175,5 +191,5 @@ def get_realized_pnl_today() -> float:
     for t in load_closed_trades():
         exit_time = t.get("exit_time", "")
         if isinstance(exit_time, str) and exit_time.startswith(today):
-            total += float(t.get("pnl_dollar", 0) or 0)
+            total += float(t.get("pnl_dollar") or 0)    # unknown P&L can't be summed
     return total

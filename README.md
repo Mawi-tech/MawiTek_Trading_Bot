@@ -176,9 +176,9 @@ python dashboard_server.py
 | Daily loss limit (halt) | 5% of equity | `risk_manager.py` → `DAILY_LOSS_LIMIT_PCT` |
 | Drawdown governor (profit protection) | graduated de-risk from the high-water mark — half size at −6%, quarter at −10%, **halt new entries at −13%**. Catches the slow multi-day bleed the daily halt resets through. HWM ratchets up and persists; anchors at current equity on first run. | `risk_manager.py` → `DRAWDOWN_GOVERNOR`, `DD_*_PCT` |
 | Rolling weekly loss limit | halt new entries if trailing 5-trading-day P&L ≤ −8% | `risk_manager.py` → `WEEKLY_LOSS_LIMIT_PCT` |
-| Max swing positions | 8 (catalyst + iv_rank + pead + bounce) | `risk_manager.py` → `MAX_SWING_POSITIONS` |
-| Max day positions | 5 (hft intraday) | `risk_manager.py` → `MAX_DAY_POSITIONS` |
-| Max total positions | 13 (swing + day) | `risk_manager.py` → `MAX_OPEN_POSITIONS` |
+| Max swing positions | 15 (catalyst + iv_rank + pead + bounce) | `risk_manager.py` → `MAX_SWING_POSITIONS` |
+| Max day positions | 10 (hft intraday) | `risk_manager.py` → `MAX_DAY_POSITIONS` |
+| Max total positions | 25 (swing + day) | `risk_manager.py` → `MAX_OPEN_POSITIONS` |
 | Per-strategy capital cap | iv-rank 35 / pead 35 / hft 25 / bounce 15 (% of equity); catalyst **retired** | `risk_manager.py` → `STRATEGY_ALLOCATION_PCT`, `RETIRED_STRATEGIES` |
 | Correlation cluster cap | ≤3 concurrent positions in any of 9 clusters (megacap_growth, index, semis, software, crypto, financials, energy, healthcare, consumer) | `risk_manager.py` → `MAX_POSITIONS_PER_GROUP` |
 | Bear-regime throttle | half size, ~40% fewer slots when SPY < 200d SMA; bounce strategy is exempt | `risk_manager.py` → `BEAR_REGIME_THROTTLE` |

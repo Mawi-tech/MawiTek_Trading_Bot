@@ -369,8 +369,10 @@ def scan_ticker(ticker: str, daily_lookback: int = DAILY_LOOKBACK_DAYS,
 def run_pead_scan(csv_path: str | None = "sp500.csv",
                   universe_limit: int = 120,
                   min_score: int = MIN_SETUP_SCORE,
-                  rotation_key: str | None = None) -> list[dict]:
-    """Full live scan pipeline. Returns setups sorted by score (desc)."""
+                  rotation_key: str | None = None,
+                  progress_cb=None) -> list[dict]:
+    """Full live scan pipeline. Returns setups sorted by score (desc).
+    `progress_cb` is called before each ticker (monitor scheduler tick)."""
     from universe import load_universe
     from market_filter import filter_universe
 
@@ -391,6 +393,8 @@ def run_pead_scan(csv_path: str | None = "sp500.csv",
 
     results = []
     for ticker in liquid:
+        if progress_cb:
+            progress_cb()
         setup = scan_ticker(ticker, bearish_allowed=bearish_ok)
         if setup and setup["setup_score"] >= min_score:
             results.append(setup)

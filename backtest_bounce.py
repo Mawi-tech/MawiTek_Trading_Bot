@@ -48,8 +48,13 @@ COOLDOWN_DAYS = 5
 SLIPPAGE_PCT  = 0.02    # 2% of the option mid, paid on entry
 
 
-def backtest_ticker(ticker, df, spy_bear, dte, tp, sl, max_hold, show_trades=False):
-    """Buy a call on each bear-regime oversold down-gap; simulate the bounce."""
+def backtest_ticker(ticker, df, spy_bear, dte, tp, sl, max_hold, show_trades=False,
+                    require_reclaim=False, require_up_close=False):
+    """Buy a call on each bear-regime oversold down-gap; simulate the bounce.
+
+    require_reclaim / require_up_close evaluate the research-flag alternatives
+    from bounce_scanner (reversal evidence required before entry)."""
+    from bounce_scanner import reversal_confirmed
     if df.empty or len(df) < ps.VOL_BASELINE_DAYS + 30 or ticker.upper() in ps.INVERSE_ETF_LIST:
         return []
 
@@ -67,6 +72,9 @@ def backtest_ticker(ticker, df, spy_bear, dte, tp, sl, max_hold, show_trades=Fal
         setup = detect_drift(df, as_of=t, bearish_allowed=True)
         if not setup or setup["direction"] != "bearish":
             continue
+        if not reversal_confirmed(df, t, require_reclaim=require_reclaim,
+                                  require_up_close=require_up_close):
+            continue
 
         spot = float(close.iloc[t])
         if spot <= 0:
@@ -78,7 +86,10 @@ def backtest_ticker(ticker, df, spy_bear, dte, tp, sl, max_hold, show_trades=Fal
         entry = _bs_price(spot, strike, dte / 365.0, iv, True) * (1 + SLIPPAGE_PCT)
         if entry <= 0.05:
             continue
-        contracts = max(1, int(STARTING_CAPITAL * RISK_PER_TRADE_PCT // (entry * 100)))
+        # No forced minimum: a contract the budget can't afford is not traded.
+        contracts = int(STARTING_CAPITAL * RISK_PER_TRADE_PCT // (entry * 100))
+        if contracts <= 0:
+            continue
 
         exit_p, reason = entry, "time"
         hold = min(max_hold, len(df) - 1 - t)
@@ -112,7 +123,8 @@ def _pf(trades):
     return abs(w / l) if l != 0 else float("inf")
 
 
-def run_backtest(tickers, days, dte, tp, sl, max_hold, show_trades=False):
+def run_backtest(tickers, days, dte, tp, sl, max_hold, show_trades=False,
+                 require_reclaim=False, require_up_close=False):
     print("\n" + "=" * 72)
     print("  CAPITULATION-BOUNCE BACKTEST  —  Strategy 5 (bear-regime longs)")
     print(f"  Tickers: {len(tickers)} | Lookback: {days}d | DTE: {dte} | "
@@ -134,7 +146,8 @@ def run_backtest(tickers, days, dte, tp, sl, max_hold, show_trades=False):
         except Exception as e:
             print(f"  [{idx}/{len(tickers)}] {ticker}: download failed ({e})")
             continue
-        t = backtest_ticker(ticker, df, spy_bear, dte, tp, sl, max_hold, show_trades)
+        t = backtest_ticker(ticker, df, spy_bear, dte, tp, sl, max_hold, show_trades,
+                            require_reclaim=require_reclaim, require_up_close=require_up_close)
         all_trades.extend(t)
         print(f"  [{idx}/{len(tickers)}] {ticker:6s} — {len(t)} bounce trades")
 
@@ -166,6 +179,10 @@ if __name__ == "__main__":
     p.add_argument("--sl", type=float, default=STOP_LOSS)
     p.add_argument("--hold", type=int, default=MAX_HOLD_DAYS)
     p.add_argument("--show-trades", action="store_true")
+    p.add_argument("--require-reversal", action="store_true",
+                   help="RESEARCH: require close > prior high before entering (bounce_scanner flag)")
+    p.add_argument("--require-up-close", action="store_true",
+                   help="RESEARCH: require an up close before entering (bounce_scanner flag)")
     a = p.parse_args()
 
     tickers = a.tickers
@@ -175,4 +192,5 @@ if __name__ == "__main__":
     elif a.max_tickers:
         tickers = tickers[:a.max_tickers]
 
-    run_backtest(tickers, a.days, a.dte, a.tp, a.sl, a.hold, show_trades=a.show_trades)
+    run_backtest(tickers, a.days, a.dte, a.tp, a.sl, a.hold, show_trades=a.show_trades,
+                 require_reclaim=a.require_reversal, require_up_close=a.require_up_close)

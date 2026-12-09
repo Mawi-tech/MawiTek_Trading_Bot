@@ -100,7 +100,8 @@ def test_pead_reconcile_noops_on_broker_failure(monkeypatch):
     monkeypatch.setattr(pe, "get_open_positions", fail)
 
     journaled, removed = [], []
-    monkeypatch.setattr(pe, "record_closed_trade", lambda **k: journaled.append(k))
+    import trade_journal
+    monkeypatch.setattr(trade_journal, "record_closed_trade", lambda **k: journaled.append(k))
     monkeypatch.setattr(pe, "_remove_position", lambda s: removed.append(s))
 
     assert pe.reconcile_pead_positions() == 0      # bailed, did not reconcile

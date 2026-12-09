@@ -94,44 +94,77 @@ def total_return(curve: list[dict]) -> float | None:
 
 # ─── Closed-trade metrics ─────────────────────────────────────────────────────
 
+# Exit reasons that, in records written before pnl_status existed, were
+# journaled with an ESTIMATED P&L (exit price defaulted to the entry price —
+# a $0 placeholder — or to a mid mark taken when the bot noticed the position
+# was gone), never a confirmed fill.
+LEGACY_UNKNOWN_EXIT_REASONS = {"closed_externally"}
+
+
+def trade_outcome(t: dict) -> str:
+    """
+    "positive" | "negative" | "breakeven" | "unknown" for one closed trade.
+
+    Unknown = the record says so (pnl_status "unknown" / pnl_dollar None), or a
+    legacy external-close record whose $0 was a placeholder, not a result.
+    Unknown outcomes are never counted as wins, losses or breakevens.
+    """
+    if t.get("pnl_status") == "unknown" or t.get("pnl_dollar") is None:
+        return "unknown"
+    try:
+        p = float(t.get("pnl_dollar"))
+    except (TypeError, ValueError):
+        return "unknown"
+    if "pnl_status" not in t and t.get("exit_reason") in LEGACY_UNKNOWN_EXIT_REASONS:
+        return "unknown"
+    if p > 0:
+        return "positive"
+    if p < 0:
+        return "negative"
+    return "breakeven"
+
+
 def trade_metrics(trades: list[dict]) -> dict:
     """
     Win rate, profit factor, expectancy, avg win/loss from closed trades.
 
-    profit_factor = gross wins / gross losses (>1 is profitable; inf if no losses)
-    expectancy    = average P&L per trade (dollars)
-    """
-    if not trades:
-        return {
-            "count": 0, "wins": 0, "losses": 0, "win_rate": 0.0,
-            "profit_factor": None, "expectancy": 0.0,
-            "avg_win": 0.0, "avg_loss": 0.0, "gross_profit": 0.0, "gross_loss": 0.0,
-        }
+    Outcomes are counted separately — wins (P&L > 0), losses (< 0),
+    breakeven (== 0) and unknown (exit price never confirmed). Rates and
+    averages use KNOWN outcomes only; `count` is every record so nothing is
+    hidden. (Breakevens used to count as wins, and unknown P&L as a $0 win.)
 
-    pnls = [float(t.get("pnl_dollar", 0) or 0) for t in trades]
-    wins = [p for p in pnls if p >= 0]
-    losses = [p for p in pnls if p < 0]
+    profit_factor = gross wins / gross losses (>1 is profitable; None if no losses)
+    expectancy    = average P&L per KNOWN trade (dollars)
+    """
+    outcomes = [trade_outcome(t) for t in trades]
+    known = [float(t.get("pnl_dollar")) for t, o in zip(trades, outcomes) if o != "unknown"]
+    wins = [p for p in known if p > 0]
+    losses = [p for p in known if p < 0]
+    n_be = sum(1 for o in outcomes if o == "breakeven")
+    n_unknown = sum(1 for o in outcomes if o == "unknown")
     gross_profit = sum(wins)
     gross_loss = abs(sum(losses))
-
     # No losing trades → profit factor is undefined/infinite. We deliberately
     # use None, NOT float("inf"): json.dump serializes inf to the literal
     # `Infinity`, which is invalid JSON and makes the browser's JSON.parse throw
     # — silently breaking the whole dashboard. The UI renders ∞ when
     # wins>0 and losses==0; None otherwise.
     profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else None
-
     return {
-        "count": len(pnls),
+        "count": len(trades),
+        "known_count": len(known),
         "wins": len(wins),
         "losses": len(losses),
-        "win_rate": round(len(wins) / len(pnls) * 100, 1),
+        "breakeven": n_be,
+        "unknown": n_unknown,
+        "win_rate": round(len(wins) / len(known) * 100, 1) if known else 0.0,
         "profit_factor": profit_factor,
-        "expectancy": round(sum(pnls) / len(pnls), 2),
+        "expectancy": round(sum(known) / len(known), 2) if known else 0.0,
         "avg_win": round(gross_profit / len(wins), 2) if wins else 0.0,
         "avg_loss": round(-gross_loss / len(losses), 2) if losses else 0.0,
         "gross_profit": round(gross_profit, 2),
         "gross_loss": round(gross_loss, 2),
+        "known_pnl": round(sum(known), 2),
     }
 
 
